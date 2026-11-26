@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -1466,6 +1467,7 @@ class Engine:
 
     def retrieve_candidates(
         self, query: str, *, limit: int = 20, filters: Mapping[str, Any] | None = None,
+        deadline_ms: float | None = None, trace: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Return candidate memories from every enabled 4.1 pathway.
 
@@ -1485,10 +1487,54 @@ class Engine:
         entity_id = spec.get("entity_id")
         min_confidence = spec.get("min_confidence")
         verification = spec.get("verification_status")
+        epistemic = spec.get("epistemic")
         visibility = spec.get("visibility")
         time_start = _optional_time(spec.get("time_start"))
         time_end = _optional_time(spec.get("time_end"))
+        now = datetime.now(timezone.utc)
         query_text = str(query or "").strip()
+        deadline_ms = deadline_ms if deadline_ms is not None else spec.get("deadline_ms")
+        deadline_at = (
+            time.perf_counter() + max(0.0, float(deadline_ms)) / 1000.0
+            if deadline_ms is not None
+            else None
+        )
+        trace = trace if trace is not None else {}
+        layers: dict[str, dict[str, Any]] = trace.setdefault("layers", {})
+
+        def run_layer(name: str, fn: Any) -> Any:
+            remaining = None if deadline_at is None else deadline_at - time.perf_counter()
+            if remaining is not None and remaining <= 0:
+                layers[name] = {"status": "skipped_deadline", "elapsed_ms": 0.0, "candidates": 0}
+                return None
+            started = time.perf_counter()
+            status = "completed"
+            result: Any = None
+            try:
+                if remaining is None:
+                    result = fn()
+                else:
+                    executor = ThreadPoolExecutor(max_workers=1)
+                    future = executor.submit(fn)
+                    try:
+                        result = future.result(timeout=max(0.001, remaining))
+                    except FutureTimeoutError:
+                        status = "timed_out"
+                    finally:
+                        executor.shutdown(wait=False)
+            except Exception as exc:
+                status = "failed"
+                layers[name] = {
+                    "status": status, "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+                    "candidates": 0, "error": str(exc)[:200],
+                }
+                return None
+            layers[name] = {
+                "status": status,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+                "candidates": 0,
+            }
+            return result
 
         def matches(memory: dict[str, Any]) -> bool:
             if memory.get("owner_id") != self.owner_id or memory.get("status") != status:
@@ -1502,6 +1548,11 @@ class Engine:
                     for item in memory.get("classifications", [])
                 ):
                     return False
+            if epistemic and not any(
+                item.get("axis") == "epistemic" and item.get("value") == epistemic
+                for item in memory.get("classifications", [])
+            ):
+                return False
             if entity_id:
                 refs = entities_for_memory(self._store, memory["memory_id"])
                 if not any(item.get("entity_id") == entity_id for item in refs):
@@ -1514,6 +1565,9 @@ class Engine:
                 return False
             temporal = memory.get("temporal") or {}
             event_time = _optional_time(temporal.get("event_time"))
+            valid_to = _optional_time(temporal.get("valid_to"))
+            if valid_to is not None and valid_to <= now:
+                return False
             if time_start is not None and (event_time is None or event_time < time_start):
                 return False
             if time_end is not None and (event_time is None or event_time > time_end):
@@ -1549,7 +1603,7 @@ class Engine:
                 memory_id,
                 {
                     "memory_id": memory_id, "score": 0.0, "paths": [],
-                    "path_ranks": {},
+                    "path_ranks": {}, "raw": {},
                     "content": memory["revisions"][-1]["content"],
                     "kind": memory.get("kind"),
                     "event_time": (memory.get("temporal") or {}).get("event_time"),
@@ -1561,18 +1615,38 @@ class Engine:
                 entry["paths"].append(path)
             if path not in entry["path_ranks"]:
                 entry["path_ranks"][path] = rank
+            entry["raw"][path] = max(float(entry["raw"].get(path, 0.0)), float(score))
             entry["score"] += 1.0 / (rrf_k + rank)
 
         if query_text:
-            direct = self.get_memory(query_text)
-            if direct is not None:
-                add(query_text, "direct", 1.0)
-            for item in self.keyword_search(query_text, limit=max(limit * 3, 10)):
+            def direct_candidates() -> list[str]:
+                return [query_text] if self.get_memory(query_text) is not None else []
+
+            before = len(hits)
+            for memory_id in run_layer("direct", direct_candidates) or []:
+                add(str(memory_id), "direct", 1.0)
+            layers["direct"]["candidates"] = len(hits) - before
+
+            before = len(hits)
+            for item in run_layer(
+                "lexical",
+                lambda: self.keyword_search(query_text, limit=max(limit * 3, 10)),
+            ) or []:
                 add(str(item["memory_id"]), "lexical", float(item["score"]))
+            layers["lexical"]["candidates"] = len(hits) - before
+
             semantic_min = float(spec.get("semantic_min_score", 0.05))
-            for item in self.semantic_search(query_text, limit=max(limit * 3, 10)):
-                if float(item["score"]) >= semantic_min:
-                    add(str(item["memory_id"]), "semantic", float(item["score"]))
+
+            def semantic_candidates() -> list[dict[str, Any]]:
+                return [
+                    item for item in self.semantic_search(query_text, limit=max(limit * 3, 10))
+                    if float(item["score"]) >= semantic_min
+                ]
+
+            before = len(hits)
+            for item in run_layer("semantic", semantic_candidates) or []:
+                add(str(item["memory_id"]), "semantic", float(item["score"]))
+            layers["semantic"]["candidates"] = len(hits) - before
 
         if time_start is not None or time_end is not None:
             clauses = ["m.owner_id=?", "m.status=?"]
@@ -1583,30 +1657,80 @@ class Engine:
             if time_end is not None:
                 clauses.append("t.event_time <= ?")
                 params.append(time_end.isoformat().replace("+00:00", "Z"))
-            rows = self._store.read(
-                "SELECT t.memory_id FROM memory_temporal t "
-                "JOIN canonical_memories m ON m.memory_id=t.memory_id "
-                "WHERE " + " AND ".join(clauses) + " ORDER BY t.event_time DESC LIMIT ?",
-                (*params, max(limit * 3, 10)),
-            )
-            for (memory_id,) in rows:
-                add(str(memory_id), "temporal", 0.5)
 
+            def temporal_candidates() -> list[str]:
+                rows = self._store.read(
+                    "SELECT t.memory_id FROM memory_temporal t "
+                    "JOIN canonical_memories m ON m.memory_id=t.memory_id "
+                    "WHERE " + " AND ".join(clauses) + " ORDER BY t.event_time DESC LIMIT ?",
+                    (*params, max(limit * 3, 10)),
+                )
+                return [str(row[0]) for row in rows]
+
+            before = len(hits)
+            for memory_id in run_layer("temporal", temporal_candidates) or []:
+                add(str(memory_id), "temporal", 0.5)
+            layers["temporal"]["candidates"] = len(hits) - before
+
+        trace["matched_before_cap"] = len(hits)
+
+        def session_of(memory_id: str) -> str:
+            row = self._store.read_one(
+                "SELECT se.session_id FROM evidence_links el "
+                "JOIN source_events se ON se.event_id=el.event_id "
+                "WHERE el.memory_id=? ORDER BY el.created_at LIMIT 1",
+                (memory_id,),
+            )
+            return str(row[0]) if row else ""
+
+        session_cap = int(spec.get("session_cap", 0) or 0)
+        if session_cap > 0:
+            counts: dict[str, int] = {}
+            kept: dict[str, dict[str, Any]] = {}
+            excluded_sessions: list[str] = []
+            for memory_id, entry in hits.items():
+                session = session_of(memory_id)
+                if counts.get(session, 0) >= session_cap:
+                    excluded_sessions.append(memory_id)
+                    continue
+                counts[session] = counts.get(session, 0) + 1
+                kept[memory_id] = entry
+            hits = kept
+            trace["session_capped"] = len(excluded_sessions)
+            trace["session_excluded_ids"] = excluded_sessions
+
+        for entry in hits.values():
+            event_time = _optional_time(entry.get("event_time"))
+            recency = (
+                1.0 / (1.0 + max(0.0, (now - event_time).total_seconds() / 86400.0))
+                if event_time is not None else 0.5
+            )
+            relevance = max(0.0, min(1.0, max(entry["raw"].values(), default=0.0)))
+            salience = float(entry.get("confidence") or 0.5)
+            entry["baseline"] = recency * relevance * salience
+        trace["baseline_order"] = [
+            item["memory_id"]
+            for item in sorted(
+                hits.values(), key=lambda item: (-item["baseline"], item["memory_id"])
+            )
+        ]
         return sorted(
             hits.values(), key=lambda item: (-item["score"], item["content"], item["memory_id"])
         )[: max(1, int(limit))]
 
     def recall(
         self, query: str, *, limit: int = 8, budget_tokens: int = 800,
-        filters: Mapping[str, Any] | None = None,
+        filters: Mapping[str, Any] | None = None, deadline_ms: float | None = None,
     ) -> RecallResult:
         """Fuse candidates and return a bounded, source-labelled envelope."""
         self._ensure_open()
         started = time.perf_counter()
+        trace: dict[str, Any] = {}
         candidates = self.retrieve_candidates(
             query, limit=max(limit * 4, 20), filters=filters,
+            deadline_ms=deadline_ms, trace=trace,
         )
-        matched = len(candidates)
+        matched = int(trace.get("matched_before_cap", len(candidates)))
         if not candidates:
             diagnostic = Diagnostic(
                 "recall.empty", "no candidate matched the query in the enabled paths",
@@ -1646,16 +1770,28 @@ class Engine:
         degraded: list[str] = []
         if self._embedder is None and str(query or "").strip():
             degraded.append("semantic")
+        for name, info in (trace.get("layers") or {}).items():
+            state = info.get("status")
+            if state in {"timed_out", "failed", "skipped_deadline"}:
+                degraded.append(f"{name}:{state}")
         status = (
             Status.DEGRADED
             if (minimum_budget is not None and not selected) or degraded
             else Status.OK
         )
+        layer_trace = tuple(
+            {"layer": name, **dict(info)} for name, info in (trace.get("layers") or {}).items()
+        )
+        baseline_order = tuple(trace.get("baseline_order") or ())
         selected_paths = sorted({path for item in selected for path in item["paths"]})
         excluded_refs = tuple(
             {"memory_id": item["memory_id"], "title": item["content"][:80]}
             for item in excluded[:10]
+        ) + tuple(
+            {"memory_id": memory_id, "title": ""}
+            for memory_id in (trace.get("session_excluded_ids") or [])[:10]
         )
+        excluded_count = max(len(excluded), matched - len(selected))
         elapsed = (time.perf_counter() - started) * 1000.0
         return RecallResult(
             operation="recall", status=status,
@@ -1665,10 +1801,12 @@ class Engine:
             ),
             memory_ids=tuple(item["memory_id"] for item in selected),
             elapsed_ms=round(elapsed, 3), budget_tokens=budget_tokens,
-            matched_count=matched, excluded_by_budget=len(excluded),
-            excluded_refs=excluded_refs, minimum_budget=minimum_budget,
-            truncated=bool(excluded), tokens_estimated=(chars + 3) // 4 if chars else 0,
+            matched_count=matched, included_count=len(selected),
+            excluded_by_budget=excluded_count,
+            excluded_refs=excluded_refs[:10], minimum_budget=minimum_budget,
+            truncated=excluded_count > 0, tokens_estimated=(chars + 3) // 4 if chars else 0,
             recall_path=tuple(selected_paths), degraded_layers=tuple(degraded),
+            layer_trace=layer_trace, baseline_order=baseline_order,
         )
 
     def record_outcome(

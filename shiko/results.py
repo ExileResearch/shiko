@@ -196,6 +196,7 @@ class RecallResult(Result):
     elapsed_ms: float = 0.0
     budget_tokens: int | None = None
     matched_count: int = 0
+    included_count: int = 0
     excluded_by_budget: int = 0
     excluded_refs: tuple[dict[str, Any], ...] = ()
     minimum_budget: int | None = None
@@ -203,6 +204,8 @@ class RecallResult(Result):
     tokens_estimated: int = 0
     recall_path: tuple[str, ...] = ()
     degraded_layers: tuple[str, ...] = ()
+    layer_trace: tuple[dict[str, Any], ...] = ()
+    baseline_order: tuple[str, ...] = ()
 
     @classmethod
     def unavailable(cls, *, reason: str, code: str = "recall.unavailable") -> "RecallResult":
@@ -220,6 +223,7 @@ class RecallResult(Result):
             "elapsed_ms": self.elapsed_ms,
             "budget_tokens": self.budget_tokens,
             "matched_count": self.matched_count,
+            "included_count": self.included_count,
             "excluded_by_budget": self.excluded_by_budget,
             "excluded_refs": [dict(item) for item in self.excluded_refs],
             "minimum_budget": self.minimum_budget,
@@ -227,6 +231,8 @@ class RecallResult(Result):
             "tokens_estimated": self.tokens_estimated,
             "recall_path": list(self.recall_path),
             "degraded_layers": list(self.degraded_layers),
+            "layer_trace": [dict(item) for item in self.layer_trace],
+            "baseline_order": list(self.baseline_order),
         }
 
 

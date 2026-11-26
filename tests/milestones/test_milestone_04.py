@@ -7,6 +7,7 @@ phases add fusion, the prompt band, the live adapter and prefetch.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -170,4 +171,67 @@ def test_candidate_retrieval(tmp_path):
     empty = engine.recall("zzzqx unrelated token")
     assert empty.status is Status.EMPTY
     assert empty.memory_ids == ()
+    engine.close()
+
+
+
+def test_fusion_and_prompt_assembly(tmp_path):
+    """Phase 4.2 — RRF, one slot per memory, deadlines and the envelope."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    _event(engine, "The wrist camera bracket is heavy.", event_id="fusion-1", at=at)
+    _event(engine, "The wrist camera bracket needs a brace.", event_id="fusion-2", at=at)
+    bracket = _memory(
+        engine, "The wrist camera bracket is heavy.", "fusion-1", at=at,
+        subject="camera", confidence=0.9,
+    )
+    brace = _memory(engine, "The wrist camera bracket needs a brace.", "fusion-2", at=at)
+
+    trace: dict = {}
+    candidates = engine.retrieve_candidates(
+        "wrist camera bracket", limit=10, deadline_ms=1000, trace=trace,
+    )
+    ids = [item["memory_id"] for item in candidates]
+    assert len(ids) == len(set(ids))
+    assert bracket["memory_id"] in ids and brace["memory_id"] in ids
+    bracket_hit = next(item for item in candidates if item["memory_id"] == bracket["memory_id"])
+    assert {"lexical", "semantic"} <= set(bracket_hit["paths"])
+    expected_score = sum(1.0 / (60 + rank) for rank in bracket_hit["path_ranks"].values())
+    assert abs(bracket_hit["score"] - expected_score) < 1e-9
+    assert trace["layers"]["direct"]["status"] == "completed"
+    assert trace["layers"]["lexical"]["status"] == "completed"
+    assert trace["layers"]["semantic"]["status"] == "completed"
+    assert bracket["memory_id"] in trace["baseline_order"]
+
+    recalled = engine.recall("wrist camera bracket", limit=2, budget_tokens=120, deadline_ms=1000)
+    assert recalled.status is Status.OK
+    assert len(recalled.memory_ids) == len(set(recalled.memory_ids))
+    assert recalled.layer_trace and recalled.baseline_order
+    assert "lexical" in recalled.recall_path
+    assert recalled.matched_count >= len(recalled.memory_ids)
+    assert recalled.included_count == len(recalled.memory_ids)
+
+    capped = engine.recall(
+        "wrist camera bracket", limit=2, budget_tokens=120,
+        filters={"session_cap": 1},
+    )
+    assert capped.included_count == 1
+    assert capped.excluded_by_budget >= 1
+    assert capped.truncated is True
+    assert capped.excluded_refs
+
+    class SlowHash(HashEmbedding):
+        def embed(self, texts):
+            time.sleep(0.25)
+            return super().embed(texts)
+
+    engine.set_embedder(SlowHash())
+    slow = engine.recall("wrist camera bracket", limit=2, budget_tokens=120, deadline_ms=20)
+    assert slow.status is Status.DEGRADED
+    assert slow.memory_ids  # lexical results survive a stalled semantic layer
+    assert any(
+        layer["layer"] == "semantic" and layer["status"] == "timed_out"
+        for layer in slow.layer_trace
+    )
+    assert any(item.startswith("semantic:timed_out") for item in slow.degraded_layers)
     engine.close()
