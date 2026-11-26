@@ -408,15 +408,32 @@ def parse_claims(raw: str) -> list[dict]:
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
-    start, end = text.find("["), text.rfind("]")
-    if start < 0 or end <= start:
-        raise ExtractionError("response contained no JSON array", detail={"preview": text[:200]})
+    stripped = text.strip()
+    whole: Any = None
     try:
-        data = json.loads(text[start:end + 1])
-    except ValueError as exc:
-        raise ExtractionError(f"response JSON is malformed: {exc}") from exc
-    if not isinstance(data, list):
-        raise ExtractionError("response JSON is not an array")
+        whole = json.loads(stripped)
+    except ValueError:
+        whole = None
+    if isinstance(whole, list):
+        data = whole
+    elif isinstance(whole, dict):
+        claims = whole.get("claims")
+        if not isinstance(claims, list):
+            raise ExtractionError(
+                "response is a JSON object, not an array",
+                detail={"keys": sorted(str(key) for key in whole)[:10]},
+            )
+        data = claims
+    else:
+        start, end = text.find("["), text.rfind("]")
+        if start < 0 or end <= start:
+            raise ExtractionError("response contained no JSON array", detail={"preview": text[:200]})
+        try:
+            data = json.loads(text[start:end + 1])
+        except ValueError as exc:
+            raise ExtractionError(f"response JSON is malformed: {exc}") from exc
+        if not isinstance(data, list):
+            raise ExtractionError("response JSON is not an array")
     return [item for item in data if isinstance(item, dict)]
 
 

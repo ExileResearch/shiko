@@ -49,7 +49,7 @@ DEFAULT_POLICY = "m2.policy.1"
 # -- helpers -----------------------------------------------------------------
 
 
-def _engine(root: Path, name: str = "jiko", **config) -> Engine:
+def _engine(root: Path, name: str = "alpha", **config) -> Engine:
     return open_engine(root / name, name, config=EngineConfig(**config))
 
 
@@ -64,7 +64,7 @@ def _capture(engine, content: str, *, event_id: str, session="s1", source_kind="
 def _v1_fixture(root: Path) -> None:
     """A schema-1 store with one event, as milestone 1 wrote it."""
     root.mkdir(parents=True, exist_ok=True)
-    ensure_manifest(root, "jiko")
+    ensure_manifest(root, "alpha")
     conn = sqlite3.connect(root / DB_NAME)
     try:
         _migration_1(conn)
@@ -82,7 +82,7 @@ def _v1_fixture(root: Path) -> None:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                "evt-v1", "jiko", "u1", "user", "Robin", "legacy-session", None,
+                "evt-v1", "alpha", "u1", "user", "Robin", "legacy-session", None,
                 "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", "private",
                 "user.message", "", '{"kind": "user.message", "id": "", "detail": {}}',
                 "legacy reading", "text/plain", "[]", "{}", "0" * 64,
@@ -191,7 +191,7 @@ def test_canonical_records_and_revisions(tmp_path):
         conn.execute("CREATE TABLE canonical_memories (memory_id TEXT PRIMARY KEY)")
         raise RuntimeError("simulated interruption")
 
-    broken = Store(legacy_root / DB_NAME, "jiko", migrations=(_migration_1, interrupted))
+    broken = Store(legacy_root / DB_NAME, "alpha", migrations=(_migration_1, interrupted))
     with pytest.raises(StorageError) as failure:
         broken.open()
     assert "migration to schema 2 failed" in str(failure.value)
@@ -205,7 +205,7 @@ def test_canonical_records_and_revisions(tmp_path):
     finally:
         raw.close()
 
-    upgraded = open_engine(legacy_root, "jiko")
+    upgraded = open_engine(legacy_root, "alpha")
     assert upgraded.schema_version == SCHEMA_VERSION
     legacy_event = upgraded.get_event("evt-v1")
     assert legacy_event is not None
@@ -278,7 +278,7 @@ def test_capture_and_archive_recovery(tmp_path):
     source_specs = (
         ("tool.result", Actor("terminal", ActorKind.TOOL), None),
         ("sensor.reading", Actor("camera", ActorKind.TOOL), None),
-        ("assistant.message", Actor("jiko", ActorKind.OWNER), None),
+        ("assistant.message", Actor("alpha", ActorKind.OWNER), None),
         ("subagent.report", Actor("helper-1", ActorKind.SUBAGENT), "parent-session"),
     )
     for index, (kind, actor, parent) in enumerate(source_specs):
@@ -482,7 +482,7 @@ def test_continuous_ingestion_pipeline(tmp_path):
         conn.execute("DELETE FROM pending_work WHERE kind='ingest.session' AND event_id='recover'")
     root = engine.root
     engine.close()
-    reopened = open_engine(root, "jiko")
+    reopened = open_engine(root, "alpha")
     recovered_state = reopened.ingestion_state("recover")
     assert recovered_state and recovered_state[0]["watermark_seq"] == 0
     swept = reopened.sweep(budget_seconds=5)

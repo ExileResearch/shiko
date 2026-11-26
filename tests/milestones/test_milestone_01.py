@@ -250,11 +250,11 @@ def test_installable_package(built_distributions, tmp_path, monkeypatch):
     home = tmp_path / "host-home"
     home.mkdir()
     ctx.provider.initialize(
-        "session-1", hermes_home=str(home), agent_identity={"name": "Jiko Prime"},
+        "session-1", hermes_home=str(home), agent_identity={"name": "Alpha Prime"},
         agent_context="primary", platform="unit",
     )
     engine = ctx.provider.engine
-    assert engine is not None and engine.owner_id == "jiko-prime"
+    assert engine is not None and engine.owner_id == "alpha-prime"
     assert engine.root == (home / "shiko").resolve()
     assert ctx.provider.prefetch("wrist") == ""
     assert ctx.provider.recall_status() is None
@@ -272,53 +272,53 @@ def test_installable_package(built_distributions, tmp_path, monkeypatch):
     assert delegation[0]["actor_kind"] == "subagent"
     assert delegation[0]["actor_id"] == "child-1"
     assert delegation[0]["delegation_parent"] == "session-1"
-    assert delegation[0]["owner_id"] == "jiko-prime"
+    assert delegation[0]["owner_id"] == "alpha-prime"
     ctx.provider.shutdown()
     assert engine.closed is True
 
 
 def test_one_owner_per_deployment(tmp_path):
     """Phase 1.2 — one store per owner; identical event IDs stay independent."""
-    jiko = open_engine(tmp_path / "jiko", "jiko")
-    kumi = open_engine(tmp_path / "kumi", "kumi")
-    assert jiko.owner_id == "jiko" and kumi.owner_id == "kumi"
-    assert jiko.open_result().created is True
+    alpha = open_engine(tmp_path / "alpha", "alpha")
+    beta = open_engine(tmp_path / "beta", "beta")
+    assert alpha.owner_id == "alpha" and beta.owner_id == "beta"
+    assert alpha.open_result().created is True
 
-    jiko_result = jiko.capture(build_envelope(
+    alpha_result = alpha.capture(build_envelope(
         "payload measured 1.24 kg", actor=Actor("scale-a", ActorKind.TOOL),
         event_id="evt-0001", session_id="shared-design",
         source_kind="tool.reading", source_id="scale-1",
         subjects=(Subject("wrist", "device", "camera wrist"),),
     ))
-    kumi_result = kumi.capture(build_envelope(
-        "payload estimated 1.5 kg", actor=Actor("kumi-scale", ActorKind.TOOL),
+    beta_result = beta.capture(build_envelope(
+        "payload estimated 1.5 kg", actor=Actor("beta-scale", ActorKind.TOOL),
         event_id="evt-0001", session_id="shared-design",
         source_kind="tool.reading", source_id="scale-1",
     ))
-    assert jiko_result.ok and kumi_result.ok
-    assert jiko.event_count == 1 and kumi.event_count == 1
+    assert alpha_result.ok and beta_result.ok
+    assert alpha.event_count == 1 and beta.event_count == 1
 
     # The same incoming event ID resolves to a different row in each owner's store.
-    jiko_row = jiko.get_event("evt-0001")
-    kumi_row = kumi.get_event("evt-0001")
-    assert jiko_row is not None and kumi_row is not None
-    assert jiko_row["owner_id"] == "jiko" and kumi_row["owner_id"] == "kumi"
-    assert jiko_row["content"] != kumi_row["content"]
-    assert jiko_row["subjects_json"] == json.dumps([{"id": "wrist", "kind": "device", "label": "camera wrist"}], sort_keys=True, separators=(",", ":"))
-    jiko.close()
-    kumi.close()
+    alpha_row = alpha.get_event("evt-0001")
+    beta_row = beta.get_event("evt-0001")
+    assert alpha_row is not None and beta_row is not None
+    assert alpha_row["owner_id"] == "alpha" and beta_row["owner_id"] == "beta"
+    assert alpha_row["content"] != beta_row["content"]
+    assert alpha_row["subjects_json"] == json.dumps([{"id": "wrist", "kind": "device", "label": "camera wrist"}], sort_keys=True, separators=(",", ":"))
+    alpha.close()
+    beta.close()
 
     # Reopen: ownership is verified, not assumed.
-    reopened = open_engine(tmp_path / "jiko", "jiko")
+    reopened = open_engine(tmp_path / "alpha", "alpha")
     assert reopened.open_result().created is False
     assert reopened.event_count == 1
 
     with pytest.raises(OwnershipError) as refusal:
-        open_engine(tmp_path / "jiko", "kumi")
-    assert "jiko" in str(refusal.value) and "kumi" in str(refusal.value)
-    assert refusal.value.detail["expected_owner"] == "jiko"
+        open_engine(tmp_path / "alpha", "beta")
+    assert "alpha" in str(refusal.value) and "beta" in str(refusal.value)
+    assert refusal.value.detail["expected_owner"] == "alpha"
 
-    # A delegated report keeps its actor and parent; the owner stays Jiko.
+    # A delegated report keeps its actor and parent; the owner stays Alpha.
     report = build_envelope(
         "measured 82 g on the kitchen scale",
         event_id="evt-0002",
@@ -334,7 +334,7 @@ def test_one_owner_per_deployment(tmp_path):
     assert stored["actor_id"] == "researcher-1"
     assert stored["actor_kind"] == "subagent"
     assert stored["delegation_parent"] == "parent-session"
-    assert stored["owner_id"] == "jiko"
+    assert stored["owner_id"] == "alpha"
 
     # Idempotent duplicate: same ID and content writes nothing.
     again = reopened.capture(build_envelope(
@@ -383,11 +383,11 @@ def test_one_owner_per_deployment(tmp_path):
     orphan.mkdir()
     (orphan / "shiko.db").write_bytes(b"")
     with pytest.raises(OwnershipError):
-        open_engine(orphan, "jiko")
+        open_engine(orphan, "alpha")
 
-    manifest = read_manifest(tmp_path / "jiko")
-    assert manifest is not None and manifest.owner_id == "jiko"
-    assert oct((tmp_path / "jiko" / "manifest.json").stat().st_mode & 0o777) == "0o600"
+    manifest = read_manifest(tmp_path / "alpha")
+    assert manifest is not None and manifest.owner_id == "alpha"
+    assert oct((tmp_path / "alpha" / "manifest.json").stat().st_mode & 0o777) == "0o600"
     reopened.close()
 
 

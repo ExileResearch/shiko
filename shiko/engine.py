@@ -66,6 +66,7 @@ from .extraction import (
     negation_gaps,
     validate_candidate,
 )
+from .ingestion import ExtractionStage
 from .owner import OwnerManifest, ensure_manifest, slugify_owner
 from .pipeline import IngestionPipeline
 from .queue import complete_by_kind, failed_jobs, is_pending, pending_count
@@ -204,13 +205,6 @@ class Engine:
         self._config = config
         self._closed = False
         self._archive = Archive(store, config.archive_dir or root)
-        self._pipeline = IngestionPipeline(
-            store,
-            debounce_ms=config.pipeline_debounce_ms,
-            max_delay_ms=config.pipeline_max_delay_ms,
-            coalesce_at=config.pipeline_coalesce_at,
-            batch_size=config.pipeline_batch_size,
-        )
         self._extractor: object = StructuredExtractor()
         self._embedder: EmbeddingProvider | None = None
         self._embedder_error: str | None = None
@@ -231,6 +225,15 @@ class Engine:
         except Exception as exc:  # an unavailable encoder is a degraded path
             self._embedder = None
             self._embedder_error = str(exc)
+        self._stage = ExtractionStage(self)
+        self._pipeline = IngestionPipeline(
+            store,
+            debounce_ms=config.pipeline_debounce_ms,
+            max_delay_ms=config.pipeline_max_delay_ms,
+            coalesce_at=config.pipeline_coalesce_at,
+            batch_size=config.pipeline_batch_size,
+            processor=self._stage.process,
+        )
 
     # -- construction -------------------------------------------------------
 
@@ -326,6 +329,61 @@ class Engine:
         if not hasattr(extractor, "extract"):
             raise TypeError("extractor must expose extract(event)")
         self._extractor = extractor
+        stage = getattr(self, "_stage", None)
+        if stage is not None:
+            stage.primary = extractor
+            if getattr(extractor, "name", "") == "structured":
+                stage.fallback = None
+            elif stage.fallback is None:
+                from .extraction import StructuredExtractor
+
+                stage.fallback = StructuredExtractor()
+
+    def set_extraction_budget(
+        self, *, max_calls: int | None = None, max_seconds: float | None = None,
+    ) -> None:
+        self._ensure_open()
+        if max_calls is not None:
+            self._stage.max_calls = max(1, int(max_calls))
+        if max_seconds is not None:
+            self._stage.max_seconds = max(0.1, float(max_seconds))
+
+    def backfill_extraction(
+        self, *, extractor: object | None = None, limit: int = 100,
+    ) -> dict[str, Any]:
+        """Run an extractor version over events that have no succeeded run."""
+        self._ensure_open()
+        active = extractor or self._extractor
+        name = str(getattr(active, "name", "structured"))
+        version = str(getattr(active, "version", "1"))
+        total_row = self._store.read_one("SELECT COUNT(*) FROM source_events")
+        total = int(total_row[0]) if total_row else 0
+        rows = self._store.read(
+            """
+            SELECT e.event_id FROM source_events e
+            WHERE NOT EXISTS (
+                SELECT 1 FROM extraction_runs r
+                WHERE r.event_id = e.event_id AND r.extractor = ?
+                  AND r.extractor_version = ? AND r.status = 'succeeded'
+            )
+            ORDER BY e.capture_seq LIMIT ?
+            """,
+            (name, version, int(limit)),
+        )
+        processed = accepted = rejected = failed = 0
+        for (event_id,) in rows:
+            result = self.extract_event(str(event_id), extractor=active)
+            if result.status == "failed":
+                failed += 1
+                continue
+            processed += 1
+            accepted += len(result.accepted)
+            rejected += len(result.rejected)
+        return {
+            "extractor": name, "version": version, "processed": processed,
+            "failed": failed, "accepted": accepted, "rejected": rejected,
+            "skipped": max(0, total - len(rows)),
+        }
 
     @property
     def store(self) -> Store:

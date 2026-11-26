@@ -29,10 +29,15 @@ from shiko.llm_config import ConfigError, build_backend, load_settings
 from shiko.records import EvidenceInput
 
 
-def _engine(root: Path) -> Engine:
-    return open_engine(root / "jiko", "jiko", config=EngineConfig(
-        pipeline_debounce_ms=20, pipeline_max_delay_ms=200,
-    ))
+def _engine(root: Path, **config) -> Engine:
+    return open_engine(
+        root / "alpha", "alpha",
+        config=EngineConfig(
+            pipeline_debounce_ms=int(config.get("pipeline_debounce_ms", 20)),
+            pipeline_max_delay_ms=int(config.get("pipeline_max_delay_ms", 200)),
+            pipeline_batch_size=int(config.get("pipeline_batch_size", 20)),
+        ),
+    )
 
 
 def _capture(engine, content: str, *, event_id: str, session="s1",
@@ -346,7 +351,7 @@ def test_identity_and_evidence_lineage(tmp_path):
     )
     echo = engine.capture_text(
         "the helper measured 82 g", event_id="echo-1", session_id="parent-session",
-        source_kind="assistant.message", actor=Actor("jiko", ActorKind.OWNER),
+        source_kind="assistant.message", actor=Actor("alpha", ActorKind.OWNER),
         metadata={"independence_root": "root-helper"},
     )
     tool = engine.capture_text(
@@ -416,6 +421,120 @@ def test_identity_and_evidence_lineage(tmp_path):
     engine.close()
 
 
+# -- 3.6 ---------------------------------------------------------------------
+
+
+def test_ingestion_extraction_stage(tmp_path):
+    """Phase 3.6 — batches extract once, stop at failures, backfill by version."""
+    from shiko import GenerativeExtractor, RecordedBackend
+
+    engine = _engine(
+        tmp_path, pipeline_debounce_ms=0, pipeline_max_delay_ms=0, pipeline_batch_size=3,
+    )
+    _capture(engine, "The arm uses a 3:1 gearing.", event_id="ing-1", session="ingest")
+    _capture(engine, "A malformed observation.", event_id="ing-2", session="ingest")
+    _capture(engine, "We proposed the M2000.", event_id="ing-3", session="ingest")
+
+    first_claims = [{
+        "content": "The arm uses a 3:1 gearing.", "quote": "The arm uses a 3:1 gearing.",
+        "kind": "semantic", "epistemic": "fact", "span": [0, 29],
+    }]
+    third_claims = [{
+        "content": "We proposed the M2000.", "quote": "We proposed the M2000.",
+        "kind": "semantic", "epistemic": "hypothesis", "span": [0, 22],
+    }]
+    backend = RecordedBackend([json.dumps(first_claims), "this is not json", json.dumps(third_claims)])
+    engine.set_extractor(GenerativeExtractor(backend, timeout=5))
+
+    first = engine.create_worker(worker_id="w1", backoff_seconds=0.0).run_once(
+        kinds=("ingest.session",)
+    )
+    assert first is not None
+    state = engine.ingestion_state("ingest")[0]
+    assert state["watermark_seq"] == 1  # stopped before the malformed event
+    report = engine.pipeline_status()["last_report"]
+    assert report["processed"] == 1 and report["accepted"] == 1
+    assert report["failed_event_id"] == "ing-2"
+    assert report["fallback_used"] is False
+    assert backend.calls == 2
+    assert len(engine.memories()) == 1
+    assert engine.vector_stats()["vectors"][0]["count"] == 1
+
+    # Retry the failed portion with a working extractor; the first event replays.
+    retry_claims = [
+        {"content": "The arm has a malformed observation.", "quote": "A malformed observation.",
+         "kind": "episodic", "epistemic": "observation", "span": [2, 25]},
+        third_claims[0],
+    ]
+    engine.set_extractor(GenerativeExtractor(
+        RecordedBackend([json.dumps([item]) for item in retry_claims]), timeout=5,
+    ))
+    drained = engine.create_worker(worker_id="w2").run_until_idle(budget_seconds=10)
+    assert drained["pending"] == 0 and drained["failures"] == 0
+    state = engine.ingestion_state("ingest")[0]
+    assert state["watermark_seq"] == state["last_enqueued_seq"]
+    assert len(engine.memories()) == 3
+    assert engine.pipeline_status()["last_report"]["processed"] == 2
+
+    # Replaying the drained batch is free and creates no duplicates.
+    replay = engine.create_worker(worker_id="w3").run_until_idle(budget_seconds=5)
+    assert replay["pending"] == 0 and len(engine.memories()) == 3
+
+    # A newer extractor version backfills without touching the originals.
+    original_ids = [memory["memory_id"] for memory in engine.memories()]
+    original_revisions = [
+        len(engine.get_memory(memory_id)["revisions"]) for memory_id in original_ids
+    ]
+
+    class VersionThree(GenerativeExtractor):
+        version = "3"
+
+    v3_claims = [
+        {"content": "The arm uses a three-to-one gearing.", "quote": "The arm uses a 3:1 gearing.",
+         "kind": "semantic", "epistemic": "fact", "span": [0, 29]},
+        {"content": "An observation was malformed.", "quote": "A malformed observation.",
+         "kind": "reflection", "epistemic": "inference", "span": [2, 25]},
+        {"content": "The M2000 was proposed.", "quote": "We proposed the M2000.",
+         "kind": "semantic", "epistemic": "hypothesis", "span": [0, 22]},
+    ]
+    backfill = engine.backfill_extraction(
+        extractor=VersionThree(
+            RecordedBackend([json.dumps([item]) for item in v3_claims]), timeout=5,
+        )
+    )
+    assert backfill["processed"] == 3 and backfill["failed"] == 0
+    assert backfill["accepted"] == 3
+    assert len(engine.memories()) == 6
+    for memory_id, revisions in zip(original_ids, original_revisions):
+        assert len(engine.get_memory(memory_id)["revisions"]) == revisions
+    runs = engine.extraction_runs()
+    versions = {run["extractor_version"] for run in runs}
+    assert {"2", "3"} <= versions
+
+    engine.close()
+    engine = _engine(tmp_path)
+
+    # A model outage falls back to structured claims for a typed event.
+    fallback_engine = _engine(tmp_path / "fallback", pipeline_debounce_ms=0, pipeline_batch_size=5)
+    _capture(
+        fallback_engine, "scale reports 82 g", event_id="fallback-1", session="fb",
+        source_kind="tool.reading", actor=Actor("kitchen-scale", ActorKind.TOOL),
+        metadata={"claims": [{
+            "content": "the scale reports 82 g", "quote": "scale reports 82 g",
+            "kind": "semantic", "epistemic": "observation", "span": [0, 18],
+        }]},
+    )
+    fallback_engine.set_extractor(GenerativeExtractor(
+        RecordedBackend([BackendTimeout("backend timed out")]), timeout=5,
+    ))
+    fallback_engine.create_worker(worker_id="fb").run_until_idle(budget_seconds=5)
+    fb_report = fallback_engine.pipeline_status()["last_report"]
+    assert fb_report["fallback_used"] is True
+    assert fb_report["accepted"] == 1
+    assert len(fallback_engine.memories()) == 1
+    fallback_engine.close()
+
+
 # -- 3.3 ---------------------------------------------------------------------
 
 
@@ -427,15 +546,15 @@ def test_episodes_across_turns_and_sessions(tmp_path):
     started = datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc)
     gear = _capture(engine, "changed the gearing to 3:1", event_id="gear-1", session="s1")
     action_a = _capture(engine, "run the load test", event_id="act-a", session="s1",
-                        source_kind="tool.call", actor=Actor("jiko", ActorKind.OWNER))
+                        source_kind="tool.call", actor=Actor("alpha", ActorKind.OWNER))
     action_b = _capture(engine, "run the pulley comparison", event_id="act-b", session="s1",
-                        source_kind="tool.call", actor=Actor("jiko", ActorKind.OWNER))
+                        source_kind="tool.call", actor=Actor("alpha", ActorKind.OWNER))
     outcome_b = _capture(engine, "pulley comparison passed", event_id="out-b", session="s1",
-                         source_kind="tool.result", actor=Actor("jiko", ActorKind.OWNER))
+                         source_kind="tool.result", actor=Actor("alpha", ActorKind.OWNER))
 
     first = engine.start_episode(
         "Gearing change and load test", goal="verify the wrist camera mount",
-        participants=("robin", "jiko"), tags=("arm", "hardware"),
+        participants=("robin", "alpha"), tags=("arm", "hardware"),
         session_id="s1", at=started,
     )
     second = engine.start_episode("Pulley comparison", goal="compare pulleys", session_id="s1", at=started)
@@ -447,14 +566,14 @@ def test_episodes_across_turns_and_sessions(tmp_path):
     )
     step_a1 = engine.add_episode_step(
         first_id, "action", "run the load test", event_id=action_a.event_id,
-        session_id="s1", actor_id="jiko", scope="shared",
+        session_id="s1", actor_id="alpha", scope="shared",
     )
     step_a2 = engine.add_episode_step(
         second_id, "action", "run the pulley comparison", event_id=action_b.event_id,
-        session_id="s1", actor_id="jiko",
+        session_id="s1", actor_id="alpha",
     )
     reflection = engine.add_episode_step(
-        first_id, "reflection", "the mount may flex under load", actor_id="jiko",
+        first_id, "reflection", "the mount may flex under load", actor_id="alpha",
     )
 
     correlation_a = step_a1["actions"][0]["correlation_id"]
@@ -485,7 +604,7 @@ def test_episodes_across_turns_and_sessions(tmp_path):
     engine.close()
     engine = _engine(tmp_path)
     outcome_a = _capture(engine, "load test completed", event_id="out-a", session="s2",
-                         source_kind="tool.result", actor=Actor("jiko", ActorKind.OWNER))
+                         source_kind="tool.result", actor=Actor("alpha", ActorKind.OWNER))
     completed = engine.record_episode_outcome(
         first_id, correlation_a, "load test completed at 82 g",
         outcome="success", event_id=outcome_a.event_id, session_id="s2",
@@ -498,7 +617,7 @@ def test_episodes_across_turns_and_sessions(tmp_path):
     assert [item["role"] for item in completed["steps"]] == [
         "observation", "action", "reflection", "outcome",
     ]
-    assert completed["participants"] == ["robin", "jiko"]
+    assert completed["participants"] == ["robin", "alpha"]
     assert completed["tags"] == ["arm", "hardware"]
 
     # One source event informed two memory types without cloning the event.

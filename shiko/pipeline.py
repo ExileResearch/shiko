@@ -51,6 +51,7 @@ class IngestionPipeline:
         coalesce_at: int = 50,
         batch_size: int = 20,
         clock: Callable[[], datetime] | None = None,
+        processor: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
     ) -> None:
         self.store = store
         self.debounce_ms = max(0, int(debounce_ms))
@@ -58,6 +59,7 @@ class IngestionPipeline:
         self.coalesce_at = max(1, int(coalesce_at))
         self.batch_size = max(1, int(batch_size))
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.processor = processor
 
     # -- capture side -------------------------------------------------------
 
@@ -186,12 +188,22 @@ class IngestionPipeline:
             (session,),
         )
         watermark, last_enqueued = (int(state[0]), int(state[1])) if state else (0, 0)
-        events = self.store.read(
-            "SELECT event_id, capture_seq FROM source_events "
-            "WHERE session_id=? AND capture_seq > ? ORDER BY capture_seq LIMIT ?",
-            (session, watermark, self.batch_size),
-        )
-        new_watermark = int(events[-1][1]) if events else last_enqueued
+        events = [
+            {"event_id": row[0], "capture_seq": int(row[1])}
+            for row in self.store.read(
+                "SELECT event_id, capture_seq FROM source_events "
+                "WHERE session_id=? AND capture_seq > ? ORDER BY capture_seq LIMIT ?",
+                (session, watermark, self.batch_size),
+            )
+        ]
+        report: dict[str, Any] | None = None
+        if events and self.processor is not None:
+            report = self.processor(events)
+            processed = int(report.get("processed", 0))
+            consumed = events[:processed]
+            new_watermark = int(consumed[-1]["capture_seq"]) if consumed else watermark
+        else:
+            new_watermark = int(events[-1]["capture_seq"]) if events else last_enqueued
         with self.store.transaction() as conn:
             conn.execute(
                 "UPDATE ingestion_state SET watermark_seq=?, last_batch_at=?, updated_at=? "
@@ -203,14 +215,23 @@ class IngestionPipeline:
                 "WHERE key='processed_batches'",
                 (_iso(now),),
             )
+            if report is not None:
+                conn.execute(
+                    "INSERT INTO pipeline_state (key, value, updated_at) VALUES ('last_report', ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (json.dumps({**report, "session_id": session}, sort_keys=True), _iso(now)),
+                )
         keep_pending = last_enqueued > new_watermark
-        return {
+        record = {
             "session_id": session,
-            "processed": len(events),
+            "processed": processed_count(events, new_watermark, watermark),
             "from_seq": watermark,
             "through_seq": new_watermark,
             "keep_pending": keep_pending,
         }
+        if report is not None:
+            record["stage"] = report
+        return record
 
     # -- observability ------------------------------------------------------
 
@@ -240,6 +261,10 @@ class IngestionPipeline:
                 "SELECT key, value FROM pipeline_state WHERE key IN ('coalesced','processed_batches')"
             )
         }
+        last_report_row = self.store.read_one(
+            "SELECT value FROM pipeline_state WHERE key='last_report'"
+        )
+        last_report = json.loads(last_report_row[0]) if last_report_row else None
         mode = "pause" if paused else ("coalesce" if pending_events >= self.coalesce_at else "normal")
         return {
             "mode": mode,
@@ -250,11 +275,16 @@ class IngestionPipeline:
             "coalesced": counters.get("coalesced", 0),
             "processed_batches": counters.get("processed_batches", 0),
             "batch_size": self.batch_size,
+            "last_report": last_report,
         }
 
 
 def _parse(value: str) -> datetime:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def processed_count(events: list[dict[str, Any]], new_watermark: int, old_watermark: int) -> int:
+    return sum(1 for event in events if old_watermark < int(event["capture_seq"]) <= new_watermark)
 
 
 def _iso(value: datetime) -> str:

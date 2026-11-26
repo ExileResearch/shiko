@@ -4,7 +4,7 @@ Nothing in this module imports a host. A custom runtime uses exactly this::
 
     from shiko import open_engine, Actor, ActorKind
 
-    with open_engine("/var/lib/shiko/jiko", owner_id="jiko") as engine:
+    with open_engine("/var/lib/shiko/alpha", owner_id="alpha") as engine:
         engine.capture_text(
             "The wrist stalled with the M2000 camera.",
             session_id="design-2026-11-20",
