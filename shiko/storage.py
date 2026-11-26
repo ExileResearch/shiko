@@ -31,7 +31,7 @@ from .envelope import SourceEnvelope
 from .errors import StorageError
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -497,9 +497,179 @@ def _migration_7(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migration_8(conn: sqlite3.Connection) -> None:
+    """The full core property groups, created before later phases populate them."""
+    for statement in (
+        "ALTER TABLE canonical_memories ADD COLUMN summary TEXT",
+        "ALTER TABLE canonical_memories ADD COLUMN modality TEXT",
+        "ALTER TABLE canonical_memories ADD COLUMN confidence REAL",
+        "ALTER TABLE canonical_memories ADD COLUMN importance REAL",
+        "ALTER TABLE canonical_memories ADD COLUMN verification_status TEXT",
+        """
+        UPDATE canonical_memories
+        SET confidence = json_extract(metadata_json, '$.confidence')
+        WHERE confidence IS NULL
+          AND json_valid(metadata_json)
+          AND json_extract(metadata_json, '$.confidence') IS NOT NULL
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS memory_access (
+            memory_id            TEXT PRIMARY KEY REFERENCES canonical_memories(memory_id) ON DELETE CASCADE,
+            utility              REAL,
+            recall_difficulty    REAL,
+            familiarity          REAL,
+            inhibition           REAL,
+            plasticity           REAL,
+            stability            REAL,
+            retrieval_threshold  REAL,
+            interference         REAL,
+            retrieval_count      INTEGER NOT NULL DEFAULT 0,
+            injection_count      INTEGER NOT NULL DEFAULT 0,
+            utilization_count    INTEGER NOT NULL DEFAULT 0,
+            successful_use_count INTEGER NOT NULL DEFAULT 0,
+            failed_recall_count  INTEGER NOT NULL DEFAULT 0,
+            last_recalled        TEXT,
+            last_activated       TEXT,
+            last_reinforced      TEXT,
+            last_evaluated       TEXT,
+            last_consolidated    TEXT,
+            last_injected        TEXT,
+            expiry               TEXT,
+            updated_at           TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS memory_context (
+            memory_id           TEXT PRIMARY KEY REFERENCES canonical_memories(memory_id) ON DELETE CASCADE,
+            encoding_context    TEXT,
+            state_json          TEXT,
+            goals_json          TEXT,
+            tasks_json          TEXT,
+            active_memory_ids_json TEXT,
+            environment         TEXT,
+            sensory_refs_json   TEXT,
+            capabilities_json   TEXT,
+            context_specificity REAL,
+            context_generality  REAL,
+            updated_at          TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS memory_predictions (
+            memory_id              TEXT PRIMARY KEY REFERENCES canonical_memories(memory_id) ON DELETE CASCADE,
+            expected_outcome       TEXT,
+            observed_outcome       TEXT,
+            prediction_error       REAL,
+            prediction_confidence  REAL,
+            novelty                REAL,
+            surprise               REAL,
+            information_gain       REAL,
+            anomaly                REAL,
+            knowledge_gap          TEXT,
+            curiosity              REAL,
+            unresolved_questions_json TEXT,
+            counterfactual_refs_json  TEXT,
+            updated_at             TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS memory_intentions (
+            intention_id          TEXT PRIMARY KEY,
+            memory_id             TEXT,
+            intention             TEXT NOT NULL,
+            triggers_json         TEXT,
+            preconditions_json    TEXT,
+            target_entities_json  TEXT,
+            priority              REAL,
+            status                TEXT NOT NULL,
+            intended_outcome      TEXT,
+            completion_evidence_json TEXT,
+            execution_history_json   TEXT,
+            dependencies_json     TEXT,
+            deadline              TEXT,
+            created_at            TEXT NOT NULL,
+            updated_at            TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS memory_intentions_status ON memory_intentions (status, priority)",
+        """
+        CREATE TABLE IF NOT EXISTS associations (
+            association_id TEXT PRIMARY KEY,
+            source_id      TEXT NOT NULL,
+            source_kind    TEXT NOT NULL DEFAULT 'memory',
+            target_id      TEXT NOT NULL,
+            target_kind    TEXT NOT NULL DEFAULT 'memory',
+            relation_type  TEXT NOT NULL,
+            directed       INTEGER NOT NULL DEFAULT 1,
+            weight         REAL,
+            confidence     REAL,
+            activation     REAL,
+            reinforcement  REAL,
+            utility        REAL,
+            decay_rate     REAL,
+            plasticity     REAL,
+            inhibition     REAL,
+            context_json   TEXT,
+            provenance_json TEXT,
+            validity_from  TEXT,
+            validity_to    TEXT,
+            traversal_count INTEGER NOT NULL DEFAULT 0,
+            last_traversed TEXT,
+            last_reinforced TEXT,
+            created_at     TEXT NOT NULL,
+            updated_at     TEXT NOT NULL,
+            UNIQUE (source_id, target_id, relation_type)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS associations_source ON associations (source_id)",
+        "CREATE INDEX IF NOT EXISTS associations_target ON associations (target_id)",
+        """
+        CREATE TABLE IF NOT EXISTS profiles (
+            profile_id      TEXT PRIMARY KEY,
+            entity_id       TEXT,
+            name            TEXT NOT NULL,
+            entity_type     TEXT NOT NULL,
+            summary         TEXT,
+            confidence      REAL,
+            attributes_json TEXT,
+            aliases_json    TEXT,
+            contradictions_json TEXT,
+            gaps_json       TEXT,
+            pending_intentions_json TEXT,
+            historical_states_json  TEXT,
+            last_encountered TEXT,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS profile_memberships (
+            profile_id TEXT NOT NULL REFERENCES profiles(profile_id) ON DELETE CASCADE,
+            memory_id  TEXT NOT NULL,
+            role       TEXT NOT NULL DEFAULT 'supports',
+            confidence REAL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (profile_id, memory_id, role)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS memory_sensory (
+            memory_id   TEXT NOT NULL REFERENCES canonical_memories(memory_id) ON DELETE CASCADE,
+            modality    TEXT NOT NULL,
+            ref_id      TEXT NOT NULL DEFAULT '',
+            artifact_id TEXT,
+            description TEXT,
+            created_at  TEXT NOT NULL,
+            PRIMARY KEY (memory_id, modality, ref_id)
+        )
+        """,
+    ):
+        conn.execute(statement)
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
-    _migration_7,
+    _migration_7, _migration_8,
 )
 
 

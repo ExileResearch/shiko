@@ -506,9 +506,10 @@ def test_lifecycle_history_and_property_groups(tmp_path):
             assert group["tables_present"], group
     assert groups["lifecycle"]["phase"] == "2.5"
     assert groups["dynamics"]["phase"] == "2.5"
-    assert groups["associations"]["status"] == "planned" and groups["associations"]["phase"] == "5.1"
+    assert groups["associations"]["phase"] == "3.5" and groups["associations"]["status"] == "present"
     assert groups["vectors"]["phase"] == "3.4" and groups["vectors"]["status"] == "present"
     assert groups["lexical"]["phase"] == "3.4" and groups["lexical"]["tables_present"]
+    assert not [group for group in groups.values() if group["status"] == "planned"]
 
     event = _capture(engine, "camera 82 g", event_id="life-1", session="s1")
     memory = engine.create_memory(MemoryDraft(

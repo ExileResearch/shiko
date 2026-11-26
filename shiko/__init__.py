@@ -50,6 +50,7 @@ from .embeddings import (
     HashEmbedding,
     cosine,
 )
+from .properties import PropertyError
 from .backends import OpenAIBackend, RecordedBackend, backend_from_env
 from .llm_config import (
     ConfigError,
@@ -105,6 +106,7 @@ __all__ = [
     "Rejection",
     "StructuredExtractor",
     "EpisodeError",
+    "PropertyError",
     "EmbeddingProvider",
     "FastEmbedProvider",
     "HashEmbedding",

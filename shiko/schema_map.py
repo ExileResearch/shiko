@@ -49,8 +49,8 @@ PROPERTY_GROUPS: tuple[dict, ...] = (
         "note": "entity references exist; profiles and memberships arrive in 7.2",
     },
     {
-        "group": "associations", "tables": (), "phase": "5.1", "status": "planned",
-        "note": "typed weighted edges with their own dynamics",
+        "group": "associations", "tables": ("associations",), "phase": "3.5", "status": "present",
+        "note": "typed weighted edges; dynamics arrive in 5.1",
     },
     {
         "group": "vectors", "tables": ("memory_vectors",), "phase": "3.4", "status": "present",
@@ -61,20 +61,28 @@ PROPERTY_GROUPS: tuple[dict, ...] = (
         "note": "FTS5/BM25 index over canonical revision content",
     },
     {
-        "group": "context", "tables": (), "phase": "8.1", "status": "planned",
-        "note": "encoding circumstances, goals, state",
+        "group": "context", "tables": ("memory_context",), "phase": "3.5", "status": "present",
+        "note": "encoding circumstances, goals and state; semantics in 8.1",
     },
     {
-        "group": "predictions", "tables": (), "phase": "8.2", "status": "planned",
-        "note": "expectations, prediction error, novelty, surprise",
+        "group": "predictions", "tables": ("memory_predictions",), "phase": "3.5", "status": "present",
+        "note": "expectations, error, novelty and surprise; semantics in 8.2",
     },
     {
-        "group": "intentions", "tables": (), "phase": "8.2", "status": "planned",
-        "note": "prospective triggers, prerequisites, completion evidence",
+        "group": "intentions", "tables": ("memory_intentions",), "phase": "3.5", "status": "present",
+        "note": "prospective triggers and completion evidence; semantics in 8.2",
     },
     {
-        "group": "profiles", "tables": (), "phase": "7.2", "status": "planned",
-        "note": "derived entity representations and memberships",
+        "group": "profiles", "tables": ("profiles", "profile_memberships"), "phase": "3.5", "status": "present",
+        "note": "entity representations and memberships; derivation in 7.2",
+    },
+    {
+        "group": "access", "tables": ("memory_access",), "phase": "3.5", "status": "present",
+        "note": "counters, last-used timestamps, utility and inhibition",
+    },
+    {
+        "group": "sensory", "tables": ("memory_sensory",), "phase": "3.5", "status": "present",
+        "note": "modality references; encoders and recall in 8.3",
     },
 )
 

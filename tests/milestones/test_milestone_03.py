@@ -638,3 +638,115 @@ def test_embedding_and_vector_substrate(tmp_path):
         "scores": results, "indexed": rebuilt_live["indexed"],
     }))
     live_engine.close()
+
+
+# -- 3.5 ---------------------------------------------------------------------
+
+
+def test_core_property_groups(tmp_path):
+    """Phase 3.5 — every core group round-trips with NULL distinct from zero."""
+    engine = _engine(tmp_path)
+    camera_event = _capture(engine, "camera 82 g", event_id="prop-1")
+    mount_event = _capture(engine, "mount plate", event_id="prop-2")
+    scale_event = _capture(engine, "scale", event_id="prop-3")
+
+    def memory(content: str, event_id: str, **fields):
+        return engine.create_memory(MemoryDraft(
+            kind="semantic", content=content, evidence=(EvidenceInput(event_id),), **fields,
+        ))
+
+    rich = memory(
+        "The wrist camera weighs 82 g.", camera_event.event_id,
+        summary="camera weight", modality="text", confidence=0.8, importance=0.6,
+        verification_status="supported",
+    )
+    mount = memory("The mount plate holds 2 kg.", mount_event.event_id)
+    scale = memory("The kitchen scale is in the drawer.", scale_event.event_id)
+    memory_id = rich["memory_id"]
+
+    context = engine.set_context(
+        memory_id, encoding_context="workshop", state={"focus": "arm"},
+        goals=["mount the camera"], tasks=["weigh"], environment="workshop",
+        capabilities=["scale"], context_specificity=0.0, context_generality=None,
+    )
+    assert context["context_specificity"] == 0.0
+    assert context["context_generality"] is None
+    assert context["goals"] == ["mount the camera"]
+
+    prediction = engine.set_prediction(
+        memory_id, expected_outcome="the mount holds 2 kg", observed_outcome=None,
+        prediction_error=None, prediction_confidence=0.5, novelty=0.0, surprise=None,
+    )
+    assert prediction["novelty"] == 0.0 and prediction["surprise"] is None
+    assert prediction["observed_outcome"] is None and prediction["prediction_error"] is None
+
+    intention = engine.add_intention(
+        "weigh the camera", memory_id=memory_id, triggers=["camera arrives"],
+        priority=0.7, status="pending", deadline="2026-12-01T00:00:00Z",
+    )
+    assert intention["triggers"] == ["camera arrives"] and intention["status"] == "pending"
+    assert intention["priority"] == 0.7
+    updated_intention = engine.update_intention(intention["intention_id"], status="completed")
+    assert updated_intention["status"] == "completed"
+
+    part_of = engine.add_association(
+        memory_id, mount["memory_id"], relation_type="part_of",
+        weight=0.0, confidence=0.8, directed=True,
+    )
+    contrast = engine.add_association(
+        memory_id, scale["memory_id"], relation_type="contrast",
+        weight=0.4, directed=False,
+    )
+    assert part_of["weight"] == 0.0 and part_of["directed"] is True
+    assert contrast["directed"] is False
+    touched = engine.touch_association(part_of["association_id"], traversed=True, reinforced=True)
+    assert touched["traversal_count"] == 1 and touched["last_traversed"] is not None
+
+    profile = engine.register_profile(
+        "wrist camera", "device", entity_id="cam-a",
+        attributes={"lens": "6 mm"}, aliases=["wrist cam"],
+    )
+    engine.link_profile_memory(profile["profile_id"], memory_id, role="describes")
+    access = engine.record_memory_access(
+        memory_id, recalled=True, injected=True, used=True, successful=True, utility=0.6,
+    )
+    assert access["retrieval_count"] == 1
+    assert access["injection_count"] == 1
+    assert access["utilization_count"] == 1
+    assert access["successful_use_count"] == 1
+    assert access["utility"] == 0.6 and access["last_recalled"] is not None
+    engine.add_sensory(memory_id, "vision", ref_id="frame-1", description="bench photo")
+
+    engine.close()
+    engine = _engine(tmp_path)
+    stored = engine.get_memory(memory_id)
+    assert stored is not None
+    assert stored["summary"] == "camera weight" and stored["confidence"] == 0.8
+    assert stored["modality"] == "text" and stored["verification_status"] == "supported"
+    assert stored["context"]["goals"] == ["mount the camera"]
+    assert stored["context"]["context_specificity"] == 0.0
+    assert stored["prediction"]["novelty"] == 0.0 and stored["prediction"]["surprise"] is None
+    assert {item["relation_type"] for item in stored["associations"]} == {"part_of", "contrast"}
+    assert stored["intentions"][0]["status"] == "completed"
+    assert stored["profiles"] == [profile["profile_id"]]
+    assert stored["access"]["retrieval_count"] == 1
+    assert stored["sensory"][0]["modality"] == "vision"
+    loaded = engine.get_profile(profile["profile_id"])
+    assert loaded is not None
+    assert loaded["attributes"] == {"lens": "6 mm"}
+    assert loaded["memberships"][0]["memory_id"] == memory_id
+
+    sparse_event = _capture(engine, "sparse", event_id="prop-4")
+    sparse = memory("A sparse fact.", sparse_event.event_id)
+    assert sparse["context"] is None
+    assert sparse["prediction"] is None
+    assert sparse["intentions"] == []
+    assert sparse["associations"] == []
+    assert sparse["access"] is None
+    assert sparse["sensory"] == []
+
+    groups = {item["group"]: item for item in engine.schema_map()}
+    assert not [item for item in groups.values() if item["status"] == "planned"]
+    for name in ("context", "predictions", "intentions", "associations", "profiles", "access", "sensory"):
+        assert groups[name]["status"] == "present" and groups[name]["tables_present"]
+    engine.close()

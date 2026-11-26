@@ -97,6 +97,25 @@ from .records import (
     set_dynamics,
 )
 from .schema_map import PROPERTY_GROUPS, schema_map
+from .properties import (
+    add_association as add_association_record,
+    add_intention as add_intention_record,
+    add_sensory as add_sensory_record,
+    associations_for as associations_for_record,
+    get_access as get_access_record,
+    get_context as get_context_record,
+    get_prediction as get_prediction_record,
+    get_profile as get_profile_record,
+    intentions as intentions_record,
+    link_profile_memory as link_profile_memory_record,
+    record_access as record_access_record,
+    register_profile as register_profile_record,
+    set_context as set_context_record,
+    set_prediction as set_prediction_record,
+    touch_association as touch_association_record,
+    update_association as update_association_record,
+    update_intention as update_intention_record,
+)
 from .results import (
     CaptureResult,
     CloseResult,
@@ -608,6 +627,8 @@ class Engine:
                 subject_kind=candidate.subject_kind,
                 subject_id=candidate.subject_id,
                 event_time=_parse_iso(event["observed_at"]),
+                modality=candidate.modality,
+                confidence=candidate.confidence,
                 metadata={
                     "extractor": name, "extractor_version": version, "run_id": run_id,
                     "quoted_speaker": candidate.quoted_speaker, "negated": candidate.negated,
@@ -976,6 +997,99 @@ class Engine:
             "fts_rows": int(fts[0]) if fts else 0,
             "memory_count": int(memories[0]) if memories else 0,
         }
+
+    # -- property groups ----------------------------------------------------
+
+    def set_context(self, memory_id: str, **fields: Any) -> dict[str, Any]:
+        self._ensure_open()
+        return set_context_record(self._store, memory_id, **fields)
+
+    def get_context(self, memory_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return get_context_record(self._store, memory_id)
+
+    def set_prediction(self, memory_id: str, **fields: Any) -> dict[str, Any]:
+        self._ensure_open()
+        return set_prediction_record(self._store, memory_id, **fields)
+
+    def get_prediction(self, memory_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return get_prediction_record(self._store, memory_id)
+
+    def add_intention(self, intention: str, **fields: Any) -> dict[str, Any]:
+        self._ensure_open()
+        return add_intention_record(self._store, intention, **fields)
+
+    def update_intention(self, intention_id: str, **fields: Any) -> dict[str, Any]:
+        self._ensure_open()
+        return update_intention_record(self._store, intention_id, **fields)
+
+    def intentions(
+        self, *, status: str | None = None, memory_id: str | None = None, limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return intentions_record(self._store, status=status, memory_id=memory_id, limit=limit)
+
+    def add_association(
+        self, source_id: str, target_id: str, *, relation_type: str = "semantic",
+        source_kind: str = "memory", target_kind: str = "memory", **fields: Any,
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        return add_association_record(
+            self._store, source_id, target_id, relation_type=relation_type,
+            source_kind=source_kind, target_kind=target_kind, **fields,
+        )
+
+    def update_association(self, association_id: str, **fields: Any) -> dict[str, Any]:
+        self._ensure_open()
+        return update_association_record(self._store, association_id, **fields)
+
+    def associations_for(self, memory_id: str, *, direction: str = "both") -> list[dict[str, Any]]:
+        self._ensure_open()
+        return associations_for_record(self._store, memory_id, direction=direction)
+
+    def touch_association(
+        self, association_id: str, *, traversed: bool = False, reinforced: bool = False,
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        return touch_association_record(
+            self._store, association_id, traversed=traversed, reinforced=reinforced,
+        )
+
+    def register_profile(self, name: str, entity_type: str, **fields: Any) -> dict[str, Any]:
+        self._ensure_open()
+        return register_profile_record(self._store, name, entity_type, **fields)
+
+    def link_profile_memory(
+        self, profile_id: str, memory_id: str, *, role: str = "supports",
+        confidence: float | None = None,
+    ) -> None:
+        self._ensure_open()
+        link_profile_memory_record(
+            self._store, profile_id, memory_id, role=role, confidence=confidence,
+        )
+
+    def get_profile(self, profile_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return get_profile_record(self._store, profile_id)
+
+    def record_memory_access(self, memory_id: str, **fields: Any) -> dict[str, Any]:
+        self._ensure_open()
+        return record_access_record(self._store, memory_id, **fields)
+
+    def get_memory_access(self, memory_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return get_access_record(self._store, memory_id)
+
+    def add_sensory(
+        self, memory_id: str, modality: str, *, ref_id: str = "",
+        artifact_id: str | None = None, description: str | None = None,
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        return add_sensory_record(
+            self._store, memory_id, modality, ref_id=ref_id,
+            artifact_id=artifact_id, description=description,
+        )
 
     def attach_artifact(
         self, event_id: str, source: str | Path | bytes, *, media_type: str, name: str = "",

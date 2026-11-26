@@ -107,6 +107,11 @@ class MemoryDraft:
     valid_to: datetime | None = None
     time_granularity: str = "unknown"
     status: str = "active"
+    summary: str | None = None
+    modality: str | None = None
+    confidence: float | None = None
+    importance: float | None = None
+    verification_status: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -118,6 +123,18 @@ class MemoryDraft:
             raise RecordError("a canonical memory needs at least one evidence link")
         if self.status not in MEMORY_STATUSES:
             raise RecordError(f"unknown memory status '{self.status}'", detail={"status": self.status})
+        if self.modality is not None and self.modality not in {
+            "text", "vision", "audio", "sensor", "mixed", "unknown",
+        }:
+            raise RecordError(f"unknown modality '{self.modality}'")
+        if self.verification_status is not None and self.verification_status not in {
+            "unverified", "supported", "verified", "disputed",
+        }:
+            raise RecordError(f"unknown verification status '{self.verification_status}'")
+        for name in ("confidence", "importance"):
+            value = getattr(self, name)
+            if value is not None and not 0.0 <= float(value) <= 1.0:
+                raise RecordError(f"{name} must be within [0, 1]")
         object.__setattr__(self, "evidence", tuple(self.evidence))
         object.__setattr__(self, "classifications", tuple(self.classifications))
         try:
@@ -167,12 +184,15 @@ def create_memory(
             """
             INSERT INTO canonical_memories
                 (memory_id, owner_id, kind, subject_kind, subject_id, status, current_revision,
-                 created_at, learned_at, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                 created_at, learned_at, metadata_json, summary, modality, confidence,
+                 importance, verification_status)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 memory_id, store.owner_id, draft.kind, draft.subject_kind, draft.subject_id,
                 draft.status, learned, learned, json.dumps(dict(draft.metadata), sort_keys=True),
+                draft.summary, draft.modality, draft.confidence, draft.importance,
+                draft.verification_status,
             ),
         )
         conn.execute(
@@ -322,7 +342,8 @@ def get_memory(store: Store, memory_id: str) -> dict[str, Any] | None:
     row = store.read_one(
         """
         SELECT memory_id, owner_id, kind, subject_kind, subject_id, status, current_revision,
-               created_at, learned_at, metadata_json
+               created_at, learned_at, metadata_json, summary, modality, confidence,
+               importance, verification_status
         FROM canonical_memories WHERE memory_id=?
         """,
         (memory_id,),
@@ -406,12 +427,41 @@ def get_memory(store: Store, memory_id: str) -> dict[str, Any] | None:
         "created_at": row[7],
         "learned_at": row[8],
         "metadata": json.loads(row[9] or "{}"),
+        "summary": row[10],
+        "modality": row[11],
+        "confidence": row[12],
+        "importance": row[13],
+        "verification_status": row[14],
         "revisions": revisions,
         "evidence": evidence,
         "classifications": classifications,
         "affect": affect,
         "temporal": temporal,
         "derived_from": derived_from,
+        **_property_groups(store, memory_id),
+    }
+
+
+def _property_groups(store: Store, memory_id: str) -> dict[str, Any]:
+    """Attach the sparse property groups; a missing row is ``None`` or empty."""
+    from .properties import (
+        associations_for,
+        get_access,
+        get_context,
+        get_prediction,
+        intentions,
+        profiles_for_memory,
+        sensory_for,
+    )
+
+    return {
+        "context": get_context(store, memory_id),
+        "prediction": get_prediction(store, memory_id),
+        "intentions": intentions(store, memory_id=memory_id),
+        "associations": associations_for(store, memory_id),
+        "access": get_access(store, memory_id),
+        "sensory": sensory_for(store, memory_id),
+        "profiles": profiles_for_memory(store, memory_id),
     }
 
 
