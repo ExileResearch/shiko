@@ -1149,6 +1149,62 @@ class Engine:
             artifact_id=artifact_id, description=description,
         )
 
+    def failed_extractions(
+        self, *, extractor: object | None = None, max_attempts: int = 3, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Events with failed runs, no success, and attempts left."""
+        self._ensure_open()
+        active = extractor or self._extractor
+        name = str(getattr(active, "name", "structured"))
+        version = str(getattr(active, "version", "1"))
+        rows = self._store.read(
+            """
+            SELECT e.event_id, COUNT(r.run_id) AS attempts, MAX(r.started_at) AS last_attempt,
+                   MAX(r.error) AS last_error
+            FROM source_events e
+            JOIN extraction_runs r ON r.event_id = e.event_id
+            WHERE r.extractor = ? AND r.extractor_version = ? AND r.status = 'failed'
+              AND NOT EXISTS (
+                  SELECT 1 FROM extraction_runs s
+                  WHERE s.event_id = e.event_id AND s.extractor = ?
+                    AND s.extractor_version = ? AND s.status = 'succeeded'
+              )
+            GROUP BY e.event_id
+            HAVING attempts < ?
+            ORDER BY MIN(e.capture_seq)
+            LIMIT ?
+            """,
+            (name, version, name, version, int(max_attempts), int(limit)),
+        )
+        return [
+            {"event_id": row[0], "attempts": int(row[1]), "last_attempt": row[2], "last_error": row[3]}
+            for row in rows
+        ]
+
+    def retry_failed_extractions(
+        self, *, extractor: object | None = None, max_attempts: int = 3, limit: int = 50,
+    ) -> dict[str, Any]:
+        """Retry failed events without blocking the live batch."""
+        self._ensure_open()
+        active = extractor or self._extractor
+        pending = self.failed_extractions(
+            extractor=active, max_attempts=max_attempts, limit=limit
+        )
+        processed = accepted = failed = 0
+        for item in pending:
+            result = self.extract_event(item["event_id"], extractor=active)
+            if result.status == "failed":
+                failed += 1
+                continue
+            processed += 1
+            accepted += len(result.accepted)
+        return {
+            "extractor": str(getattr(active, "name", "structured")),
+            "version": str(getattr(active, "version", "1")),
+            "attempted": len(pending), "processed": processed,
+            "failed": failed, "accepted": accepted,
+        }
+
     def attach_artifact(
         self, event_id: str, source: str | Path | bytes, *, media_type: str, name: str = "",
     ) -> dict[str, Any]:
@@ -1294,7 +1350,9 @@ class Engine:
 
     def pipeline_status(self) -> dict[str, Any]:
         self._ensure_open()
-        return self._pipeline.status()
+        status = self._pipeline.status()
+        status["failed_extractions"] = len(self.failed_extractions(max_attempts=1_000_000))
+        return status
 
     def set_pipeline_paused(self, paused: bool) -> dict[str, Any]:
         self._ensure_open()
@@ -1323,10 +1381,11 @@ class Engine:
         ]
 
     def sweep(self, *, budget_seconds: float = 2.0, max_jobs: int = 200) -> dict[str, Any]:
-        """Drain queued work in-process; the cron/systemd entry point."""
+        """Drain queued work and retry failed extractions; the cron/systemd entry point."""
         self._ensure_open()
         worker = self.create_worker(worker_id="sweep")
         summary = worker.run_until_idle(budget_seconds=budget_seconds, max_jobs=max_jobs)
+        summary["retry"] = self.retry_failed_extractions()
         self._diagnostics.emit(
             Diagnostic("pipeline.sweep", "sweep drained queued work", Severity.INFO, dict(summary))
         )

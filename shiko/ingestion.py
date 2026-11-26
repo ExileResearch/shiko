@@ -50,8 +50,7 @@ class ExtractionStage:
         rejected = 0
         accepted_ids: list[str] = []
         model_ids: set[str] = set()
-        failed_event: str | None = None
-        failure: str | None = None
+        failed_events: list[dict[str, str]] = []
         used_fallback = False
         last_seq = 0
 
@@ -65,9 +64,12 @@ class ExtractionStage:
                 used_fallback = True
                 result = self.engine.extract_event(event["event_id"], extractor=self.fallback)
             if result.status == "failed":
-                failed_event = event["event_id"]
-                failure = _failure_message(result)
-                break
+                # The event is already durable. Skip it, keep the batch moving,
+                # and let retry_failed_extractions() try it again later.
+                failed_events.append({"event_id": event["event_id"], "error": _failure_message(result)})
+                processed += 1
+                last_seq = int(event["capture_seq"])
+                continue
             processed += 1
             accepted += len(result.accepted)
             rejected += len(result.rejected)
@@ -84,13 +86,15 @@ class ExtractionStage:
             except Exception:
                 vectors_missing += 1
         report = {
-            "status": "ok" if failed_event is None and processed == len(events) else "partial",
+            "status": "degraded" if failed_events else ("ok" if processed == len(events) else "partial"),
             "processed": processed,
             "batch_size": len(events),
             "accepted": accepted,
             "rejected": rejected,
-            "failed_event_id": failed_event,
-            "error": failure,
+            "failed_event_id": failed_events[0]["event_id"] if failed_events else None,
+            "failed_events": failed_events,
+            "failed": len(failed_events),
+            "error": failed_events[0]["error"] if failed_events else None,
             "fallback_used": used_fallback,
             "calls": _calls(self.primary) - calls_before,
             "model_ids": sorted(model_ids),

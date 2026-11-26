@@ -451,30 +451,31 @@ def test_ingestion_extraction_stage(tmp_path):
     )
     assert first is not None
     state = engine.ingestion_state("ingest")[0]
-    assert state["watermark_seq"] == 1  # stopped before the malformed event
+    assert state["watermark_seq"] == 3  # the batch continues past the malformed event
     report = engine.pipeline_status()["last_report"]
-    assert report["processed"] == 1 and report["accepted"] == 1
-    assert report["failed_event_id"] == "ing-2"
+    assert report["processed"] == 3 and report["accepted"] == 2
+    assert report["failed_event_id"] == "ing-2" and report["failed"] == 1
     assert report["fallback_used"] is False
-    assert backend.calls == 2
-    assert len(engine.memories()) == 1
-    assert engine.vector_stats()["vectors"][0]["count"] == 1
+    assert backend.calls == 3
+    assert len(engine.memories()) == 2
+    assert engine.vector_stats()["vectors"][0]["count"] == 2
+    assert engine.pipeline_status()["failed_extractions"] == 1
 
-    # Retry the failed portion with a working extractor; the first event replays.
-    retry_claims = [
-        {"content": "The arm has a malformed observation.", "quote": "A malformed observation.",
-         "kind": "episodic", "epistemic": "observation", "span": [2, 25]},
-        third_claims[0],
-    ]
-    engine.set_extractor(GenerativeExtractor(
-        RecordedBackend([json.dumps([item]) for item in retry_claims]), timeout=5,
-    ))
+    # Retry only the failed event; the successful ones are untouched.
+    retry_claims = [{
+        "content": "The arm has a malformed observation.", "quote": "A malformed observation.",
+        "kind": "episodic", "epistemic": "observation", "span": [2, 25],
+    }]
+    retry_extractor = GenerativeExtractor(RecordedBackend([json.dumps(retry_claims)]), timeout=5)
+    engine.set_extractor(retry_extractor)
+    retried = engine.retry_failed_extractions()
+    assert retried["attempted"] == 1 and retried["accepted"] == 1
+    assert len(engine.memories()) == 3
+    assert engine.failed_extractions() == []
     drained = engine.create_worker(worker_id="w2").run_until_idle(budget_seconds=10)
     assert drained["pending"] == 0 and drained["failures"] == 0
     state = engine.ingestion_state("ingest")[0]
     assert state["watermark_seq"] == state["last_enqueued_seq"]
-    assert len(engine.memories()) == 3
-    assert engine.pipeline_status()["last_report"]["processed"] == 2
 
     # Replaying the drained batch is free and creates no duplicates.
     replay = engine.create_worker(worker_id="w3").run_until_idle(budget_seconds=5)

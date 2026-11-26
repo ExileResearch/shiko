@@ -89,16 +89,6 @@ class Worker:
             logger.warning("job %s (%s) failed: %s -> %s", job.job_id, job.kind, exc, state)
             return {"job_id": job.job_id, "kind": job.kind, "state": state, "error": str(exc)}
         if isinstance(outcome, dict) and outcome.get("keep_pending"):
-            stage = outcome.get("stage") or {}
-            if stage.get("failed_event_id"):
-                state = fail(
-                    self.store, job.job_id, stage.get("error") or "extraction failed",
-                    worker_id=self.worker_id, backoff_seconds=self.backoff_seconds, now=self._clock(),
-                )
-                return {
-                    "job_id": job.job_id, "kind": job.kind, "event_id": job.event_id,
-                    "state": state, **{k: v for k, v in outcome.items() if k != "keep_pending"},
-                }
             defer(self.store, job.job_id, now=self._clock())
             return {
                 "job_id": job.job_id, "kind": job.kind, "event_id": job.event_id,
