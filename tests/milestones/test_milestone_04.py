@@ -23,6 +23,7 @@ from shiko import (
     build_envelope,
     open_engine,
 )
+from shiko.adapters.hermes import ShikoProvider
 from shiko.embeddings import HashEmbedding
 from shiko.results import Status
 
@@ -235,3 +236,54 @@ def test_fusion_and_prompt_assembly(tmp_path):
     )
     assert any(item.startswith("semantic:timed_out") for item in slow.degraded_layers)
     engine.close()
+
+
+
+def test_live_adapter_and_continuity(tmp_path):
+    """Phase 4.3 — provider recall, status, sanitation and session rebinding."""
+    home = tmp_path / "hermes-home"
+    home.mkdir()
+    provider = ShikoProvider()
+    assert provider.is_available() is True
+    provider.initialize(
+        "session-1", hermes_home=str(home), agent_identity={"name": "Alpha Prime"},
+        agent_context="primary", platform="unit",
+    )
+    engine = provider.engine
+    assert engine is not None and engine.owner_id == "alpha-prime"
+
+    provider.sync_turn(
+        "<shiko-memory>stale recalled text</shiko-memory> I found a camera for the wrist.",
+        "How heavy is it?", session_id="session-1",
+        turn_author={"id": "u1", "name": "Robin"},
+    )
+    events = engine.events(session_id="session-1")
+    user_event = next(item for item in events if item["source_kind"] == "hermes.turn.user")
+    assert "<shiko-memory>" not in user_event["content"]
+    assert "I found a camera" in user_event["content"]
+
+    engine.create_memory(MemoryDraft(
+        kind="semantic", content="The wrist camera is heavy.",
+        evidence=(EvidenceInput(user_event["event_id"]),), subject_kind="device", subject_id="camera",
+        event_time=datetime(2026, 11, 24, 9, 0, tzinfo=timezone.utc),
+    ))
+    provider._warm.clear()
+    context = provider.prefetch("How heavy is the wrist camera?")
+    assert context.startswith("<shiko-memory>") and "The wrist camera is heavy." in context
+    status = provider.recall_status()
+    assert status is not None and status.provider_label == "SHIKO" and status.count == 1
+
+    assert provider.prefetch("thanks") == ""
+    assert provider.recall_status() is None
+
+    provider.on_delegation("weigh the camera", "measured 82 g", child_session_id="child-1")
+    delegation = next(
+        item for item in engine.events(session_id="session-1")
+        if item["source_kind"] == "hermes.delegation.report"
+    )
+    assert delegation["actor_kind"] == "subagent" and delegation["actor_id"] == "child-1"
+
+    provider.on_session_switch("session-2")
+    assert provider._session_id == "session-2"
+    provider.shutdown()
+    assert engine.closed is True

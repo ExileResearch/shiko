@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -35,14 +38,37 @@ logger = logging.getLogger("shiko.hermes")
 
 try:  # pragma: no cover - depends on the host being importable
     from agent.memory_provider import MemoryProvider as _MemoryProviderBase
+    from agent.memory_provider import RecallStatus as _RecallStatus
 
     HOST_CONTRACT = True
 except Exception:  # ImportError, or a host module that is not importable yet
     _MemoryProviderBase = object
+
+    class _RecallStatus:  # local stand-in for standalone adapter tests
+        def __init__(self, provider_label: str, count: int, glyph: str = "◇"):
+            self.provider_label = provider_label
+            self.count = count
+            self.glyph = glyph
+
     HOST_CONTRACT = False
 
 _DISABLED_VALUES = {"1", "true", "yes", "on"}
 _NON_PRIMARY_CONTEXTS = {"subagent", "cron", "flush", "auxiliary"}
+_TRIVIAL_PROMPT_RE = re.compile(
+    r"^(yes|no|ok|okay|sure|thanks|thank you|y|n|yep|nope|yeah|nah|"
+    r"hi|hey|hello|yo|sup|continue|go ahead|do it|proceed|got it|cool|nice|great|done|next|lgtm|k)"
+    r"[\s!?.:;,\"'~\u2018\u2019\u201c\u201d\u2014\u2013\u2026()\[\]{}<>*&^%$#@!+=`\u00a0]*$",
+    re.IGNORECASE,
+)
+_INJECTED_BLOCK_RE = re.compile(r"<\s*shiko-memory(?:\s+[^>]*)?>[\s\S]*?<\s*/\s*shiko-memory\s*>", re.IGNORECASE)
+_SECRET_RE = re.compile(r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b")
+
+
+def _sanitize(text: str) -> str:
+    """Strip recalled blocks and obvious credentials before capture."""
+    clean = _INJECTED_BLOCK_RE.sub("", str(text or ""))
+    clean = _SECRET_RE.sub("[redacted]", clean)
+    return clean.strip()
 
 
 def _truthy(name: str) -> bool:
@@ -74,6 +100,10 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         self._last_error: Diagnostic | None = None
         self._owner_hint = ""
         self._closed = False
+        self._warm: dict[str, tuple[float, str, int]] = {}
+        self._warm_lock = threading.Lock()
+        self._last_recall_status = None
+        self._prefetch_budget = int(os.environ.get("SHIKO_PREFETCH_TOKENS", "800") or 800)
 
     # -- identity -----------------------------------------------------------
 
@@ -165,6 +195,9 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         self._session_id = str(new_session_id or previous)
         if reset:
             self._turn_index = 0
+        with self._warm_lock:
+            self._warm.pop(self._session_id, None)
+            self._warm.pop(previous, None)
         self._emit(
             Diagnostic(
                 "adapter.session_switch",
@@ -186,16 +219,65 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
     # -- recall (milestone 4) ----------------------------------------------
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
-        return ""
+        """Consume a warm band or run a bounded cold recall; never inject twice."""
+        if not self._engine or _TRIVIAL_PROMPT_RE.match(str(query or "").strip()):
+            self._last_recall_status = None
+            return ""
+        session = session_id or self._session_id
+        warm = self._take_warm(session)
+        if warm is not None:
+            context, count = warm
+            self._last_recall_status = _RecallStatus("SHIKO", count) if count else None
+        else:
+            try:
+                result = self._engine.recall(
+                    query, budget_tokens=self._prefetch_budget,
+                    deadline_ms=float(os.environ.get("SHIKO_RECALL_DEADLINE_MS", "1200") or 1200),
+                )
+            except Exception as exc:
+                self._report("adapter.recall_failed", str(exc), {"session_id": session})
+                self._last_recall_status = None
+                return ""
+            context, count = result.context, len(result.memory_ids)
+            self._last_recall_status = _RecallStatus("SHIKO", count) if count else None
+        if not context:
+            self._last_recall_status = None
+            return ""
+        return f"<shiko-memory>\n{context}\n</shiko-memory>"
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
-        return None
+        if not self._engine or _TRIVIAL_PROMPT_RE.match(str(query or "").strip()):
+            return
+        session = session_id or self._session_id
+
+        def run() -> None:
+            try:
+                result = self._engine.recall(
+                    query, budget_tokens=self._prefetch_budget,
+                    deadline_ms=float(os.environ.get("SHIKO_RECALL_DEADLINE_MS", "1200") or 1200),
+                )
+            except Exception:
+                return
+            with self._warm_lock:
+                self._warm[session] = (time.monotonic(), result.context, len(result.memory_ids))
+
+        threading.Thread(target=run, name="shiko-prefetch", daemon=True).start()
 
     def recall_status(self):
-        return None
+        return self._last_recall_status
 
     def system_prompt_block(self) -> str:
         return ""
+
+    def _take_warm(self, session: str) -> tuple[str, int] | None:
+        with self._warm_lock:
+            entry = self._warm.pop(session, None)
+        if entry is None:
+            return None
+        created, context, count = entry
+        if time.monotonic() - created > float(os.environ.get("SHIKO_PREFETCH_TTL", "30") or 30):
+            return None
+        return context, count
 
     # -- capture ------------------------------------------------------------
 
@@ -223,6 +305,8 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
                 source_kind="hermes.turn.assistant",
                 metadata={"turn_index": self._turn_index, "role": "assistant", "message_count": message_count, "platform": self._platform},
             )
+        if user_content:
+            self.queue_prefetch(user_content, session_id=session)
 
     def on_delegation(self, task: str, result: str, *, child_session_id: str = "", **kwargs) -> None:
         if not result:
@@ -329,9 +413,12 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
                     Severity.WARNING,
                 )
             return None
+        clean = _sanitize(content)
+        if not clean:
+            return None
         try:
             result = self._engine.capture_text(
-                content,
+                clean,
                 event_id=f"hermes:{uuid.uuid4().hex}",
                 actor=actor,
                 session_id=session_id or self._session_id,
