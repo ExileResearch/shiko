@@ -205,6 +205,7 @@ class RecallResult(Result):
     recall_path: tuple[str, ...] = ()
     degraded_layers: tuple[str, ...] = ()
     layer_trace: tuple[dict[str, Any], ...] = ()
+    candidate_trace: tuple[dict[str, Any], ...] = ()
     baseline_order: tuple[str, ...] = ()
 
     @classmethod
@@ -232,6 +233,7 @@ class RecallResult(Result):
             "recall_path": list(self.recall_path),
             "degraded_layers": list(self.degraded_layers),
             "layer_trace": [dict(item) for item in self.layer_trace],
+            "candidate_trace": [dict(item) for item in self.candidate_trace],
             "baseline_order": list(self.baseline_order),
         }
 

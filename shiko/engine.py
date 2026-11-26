@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import time
 import uuid
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -101,6 +101,7 @@ from .records import (
     set_dynamics,
 )
 from .schema_map import PROPERTY_GROUPS, schema_map
+from .temporal import resolve_relative_time
 from .properties import (
     add_association as add_association_record,
     add_intention as add_intention_record,
@@ -1492,7 +1493,16 @@ class Engine:
         time_start = _optional_time(spec.get("time_start"))
         time_end = _optional_time(spec.get("time_end"))
         now = datetime.now(timezone.utc)
+        exclude_event_id = str(spec.get("exclude_event_id") or "")
         query_text = str(query or "").strip()
+        cue_tokens = sorted({
+            token for token in re.findall(r"[a-z0-9_]+", query_text.lower())
+            if len(token) > 2 and token not in {
+                "the", "and", "for", "with", "that", "this", "from", "what", "when",
+                "where", "how", "need", "new", "does", "did", "was", "were", "you",
+                "your", "about", "into", "have", "has", "had", "are", "its", "our",
+            }
+        })
         deadline_ms = deadline_ms if deadline_ms is not None else spec.get("deadline_ms")
         deadline_at = (
             time.perf_counter() + max(0.0, float(deadline_ms)) / 1000.0
@@ -1575,6 +1585,8 @@ class Engine:
             evidence = memory.get("evidence") or []
             if not evidence:
                 return False
+            if exclude_event_id and any(link.get("event_id") == exclude_event_id for link in evidence):
+                return False
             visible = False
             for link in evidence:
                 row = self._store.read_one(
@@ -1593,17 +1605,18 @@ class Engine:
         path_counts: dict[str, int] = {}
         rrf_k = float(spec.get("rrf_k", 60))
 
-        def add(memory_id: str, path: str, score: float) -> None:
+        def add(memory_id: str, path: str, score: float) -> dict[str, Any] | None:
             memory = self.get_memory(memory_id)
             if memory is None or not matches(memory):
-                return
+                return None
             path_counts[path] = path_counts.get(path, 0) + 1
             rank = path_counts[path]
             entry = hits.setdefault(
                 memory_id,
                 {
                     "memory_id": memory_id, "score": 0.0, "paths": [],
-                    "path_ranks": {}, "raw": {},
+                    "path_ranks": {}, "raw": {}, "association_weight": 0.0,
+                    "association_paths": [],
                     "content": memory["revisions"][-1]["content"],
                     "kind": memory.get("kind"),
                     "event_time": (memory.get("temporal") or {}).get("event_time"),
@@ -1617,6 +1630,7 @@ class Engine:
                 entry["path_ranks"][path] = rank
             entry["raw"][path] = max(float(entry["raw"].get(path, 0.0)), float(score))
             entry["score"] += 1.0 / (rrf_k + rank)
+            return entry
 
         exact = self.get_memory(query_text) if query_text else None
         if query_text and exact is not None:
@@ -1643,7 +1657,7 @@ class Engine:
                 add(str(item["memory_id"]), "lexical", float(item["score"]))
             layers["lexical"]["candidates"] = len(hits) - before
 
-            semantic_min = float(spec.get("semantic_min_score", 0.05))
+            semantic_min = float(spec.get("semantic_min_score", 0.2))
 
             def semantic_candidates() -> list[dict[str, Any]]:
                 return [
@@ -1655,6 +1669,50 @@ class Engine:
             for item in run_layer("semantic", semantic_candidates) or []:
                 add(str(item["memory_id"]), "semantic", float(item["score"]))
             layers["semantic"]["candidates"] = len(hits) - before
+
+            def entity_candidates() -> list[str]:
+                found: list[str] = []
+                for token in cue_tokens:
+                    resolution = resolve_entity(self._store, token)
+                    for match in resolution.get("matches", []):
+                        for (memory_id,) in self._store.read(
+                            "SELECT DISTINCT memory_id FROM entity_refs "
+                            "WHERE entity_id=? AND memory_id IS NOT NULL",
+                            (match["entity_id"],),
+                        ):
+                            found.append(str(memory_id))
+                return found
+
+            before = len(hits)
+            for memory_id in run_layer("entity", entity_candidates) or []:
+                add(str(memory_id), "entity", 0.7)
+            layers["entity"]["candidates"] = len(hits) - before
+
+            def cue_temporal_candidates() -> list[str]:
+                resolved, _basis = resolve_relative_time(query_text, now)
+                if resolved is None:
+                    return []
+                start = resolved.replace(hour=0, minute=0, second=0, microsecond=0)
+                end = start + timedelta(days=1)
+                rows = self._store.read(
+                    "SELECT t.memory_id FROM memory_temporal t "
+                    "JOIN canonical_memories m ON m.memory_id=t.memory_id "
+                    "WHERE m.owner_id=? AND m.status=? AND t.event_time >= ? AND t.event_time < ? "
+                    "ORDER BY t.event_time DESC LIMIT ?",
+                    (self.owner_id, status, start.isoformat().replace("+00:00", "Z"),
+                     end.isoformat().replace("+00:00", "Z"), max(limit * 3, 10)),
+                )
+                return [str(row[0]) for row in rows]
+
+            before = len(hits)
+            for memory_id in run_layer("temporal", cue_temporal_candidates) or []:
+                add(str(memory_id), "temporal", 0.5)
+            layers["temporal"]["candidates"] = len(hits) - before
+            trace["cues"] = {
+                "tokens": cue_tokens,
+                "entities": [match.get("entity_id") for token in cue_tokens
+                             for match in resolve_entity(self._store, token).get("matches", [])],
+            }
 
         if time_start is not None or time_end is not None:
             clauses = ["m.owner_id=?", "m.status=?"]
@@ -1679,6 +1737,64 @@ class Engine:
             for memory_id in run_layer("temporal", temporal_candidates) or []:
                 add(str(memory_id), "temporal", 0.5)
             layers["temporal"]["candidates"] = len(hits) - before
+
+        competition_pairs: list[tuple[str, str, float]] = []
+        if exact is None and hits:
+            seed_limit = int(spec.get("association_seeds", 12) or 12)
+            hops = max(0, int(spec.get("association_hops", 2) or 2))
+            fanout = max(1, int(spec.get("association_fanout", 8) or 8))
+            min_weight = float(spec.get("association_min_weight", 0.05) or 0.05)
+            current = sorted(hits, key=lambda item: -hits[item]["score"])[:seed_limit]
+            seen_edges: set[str] = set()
+            expanded = 0
+            for _hop in range(hops):
+                if not current:
+                    break
+                placeholders = ",".join("?" for _ in current)
+                rows = self._store.read(
+                    "SELECT association_id, source_id, target_id, relation_type, weight, confidence, inhibition "
+                    "FROM associations WHERE (source_id IN (" + placeholders + ") OR target_id IN (" + placeholders + ")) "
+                    "AND (validity_to IS NULL OR validity_to > ?) "
+                    "ORDER BY COALESCE(weight, 0) DESC LIMIT ?",
+                    (*current, *current, now.isoformat().replace("+00:00", "Z"), seed_limit * fanout),
+                )
+                next_nodes: list[str] = []
+                for edge_id, source, target, relation, weight, _confidence, inhibition in rows:
+                    if edge_id in seen_edges:
+                        continue
+                    seen_edges.add(edge_id)
+                    weight_value = float(weight or 0.0)
+                    if abs(weight_value) < min_weight:
+                        continue
+                    if relation in {"competes", "contrast"} and source in hits and target in hits:
+                        competition_pairs.append((str(source), str(target), abs(weight_value)))
+                        continue
+                    for neighbor in (str(target), str(source)):
+                        is_new = neighbor not in hits
+                        entry = add(neighbor, "association", 0.35)
+                        if entry is not None:
+                            if is_new:
+                                expanded += 1
+                                next_nodes.append(neighbor)
+                            entry["association_weight"] = max(
+                                float(entry.get("association_weight", 0.0)),
+                                abs(weight_value) * float(_confidence or 0.5),
+                            )
+                            entry["association_paths"].append({
+                                "association_id": edge_id, "relation": relation,
+                                "from": source, "to": target, "weight": weight_value,
+                            })
+                current = next_nodes[:seed_limit]
+            layers["association"] = {
+                "status": "completed", "elapsed_ms": 0.0,
+                "candidates": expanded,
+            }
+            trace["association_edges"] = len(seen_edges)
+
+        for disabled in ("archive", "kb", "skills", "affective", "contextual", "prospective", "structural", "repair"):
+            layers.setdefault(disabled, {
+                "status": "disabled", "elapsed_ms": 0.0, "candidates": 0,
+            })
 
         trace["matched_before_cap"] = len(hits)
 
@@ -1707,6 +1823,13 @@ class Engine:
             trace["session_capped"] = len(excluded_sessions)
             trace["session_excluded_ids"] = excluded_sessions
 
+        weight_defaults = {
+            "rrf": 0.55, "activation": 0.10, "utility": 0.10, "recency": 0.10,
+            "confidence": 0.10, "association": 0.10, "familiarity": 0.05,
+            "inhibition": 0.10,
+        }
+        weights = {**weight_defaults, **dict(spec.get("weights") or {})}
+        max_rrf = max((float(entry["score"]) for entry in hits.values()), default=1.0) or 1.0
         for entry in hits.values():
             event_time = _optional_time(entry.get("event_time"))
             recency = (
@@ -1715,15 +1838,77 @@ class Engine:
             )
             relevance = max(0.0, min(1.0, max(entry["raw"].values(), default=0.0)))
             salience = float(entry.get("confidence") or 0.5)
+            access = self._store.read_one(
+                "SELECT d.activation, a.utility, a.familiarity, a.inhibition "
+                "FROM memory_access a LEFT JOIN memory_dynamics d ON d.memory_id=a.memory_id "
+                "WHERE a.memory_id=?",
+                (entry["memory_id"],),
+            )
+            activation = float(access[0] or 0.0) if access else 0.0
+            utility = float(access[1] or 0.0) if access else 0.0
+            familiarity = float(access[2] or 0.0) if access else 0.0
+            inhibition = float(access[3] or 0.0) if access else 0.0
+            signals = {
+                "rrf": float(entry["score"]) / max_rrf,
+                "activation": activation,
+                "utility": utility,
+                "recency": recency,
+                "confidence": float(entry.get("confidence") or 0.5),
+                "association": float(entry.get("association_weight", 0.0)),
+                "familiarity": familiarity,
+                "inhibition": inhibition,
+            }
+            entry["signals"] = signals
             entry["baseline"] = recency * relevance * salience
+            entry["final_score"] = (
+                weights["rrf"] * signals["rrf"]
+                + weights["activation"] * activation
+                + weights["utility"] * utility
+                + weights["recency"] * recency
+                + weights["confidence"] * signals["confidence"]
+                + weights["association"] * signals["association"]
+                + weights["familiarity"] * familiarity
+                - weights["inhibition"] * inhibition
+            )
+
+        for source, target, weight in competition_pairs:
+            left, right = hits.get(source), hits.get(target)
+            if left is None or right is None:
+                continue
+            loser = left if left["final_score"] < right["final_score"] else right
+            loser["final_score"] -= 0.2 * weight
+            loser.setdefault("competition", []).append({"with": source if loser is right else target, "weight": weight})
+
+        ranked = sorted(
+            hits.values(), key=lambda item: (-item["final_score"], item["content"], item["memory_id"])
+        )
+        kept: dict[str, dict[str, Any]] = {}
+        candidate_trace: list[dict[str, Any]] = []
+        for entry in ranked:
+            key = re.sub(r"[^a-z0-9]+", " ", entry["content"].lower()).strip()
+            dropped = key in kept
+            trace_item = {
+                "memory_id": entry["memory_id"], "paths": list(entry["paths"]),
+                "path_ranks": dict(entry["path_ranks"]), "rrf": entry["score"],
+                "signals": dict(entry["signals"]), "final": round(entry["final_score"], 6),
+                "baseline": round(entry["baseline"], 6), "kept": not dropped,
+                "evidence_ids": [link["event_id"] for link in (self.get_memory(entry["memory_id"]) or {}).get("evidence", [])],
+            }
+            if dropped:
+                trace_item["dropped"] = "duplicate_content"
+            else:
+                kept[entry["memory_id"]] = entry
+            candidate_trace.append(trace_item)
+        trace["candidate_trace"] = candidate_trace
         trace["baseline_order"] = [
             item["memory_id"]
             for item in sorted(
                 hits.values(), key=lambda item: (-item["baseline"], item["memory_id"])
             )
         ]
+        trace["competition_pairs"] = len(competition_pairs)
         return sorted(
-            hits.values(), key=lambda item: (-item["score"], item["content"], item["memory_id"])
+            kept.values(), key=lambda item: (-item["final_score"], item["content"], item["memory_id"])
         )[: max(1, int(limit))]
 
     def recall(
@@ -1791,6 +1976,7 @@ class Engine:
             {"layer": name, **dict(info)} for name, info in (trace.get("layers") or {}).items()
         )
         baseline_order = tuple(trace.get("baseline_order") or ())
+        candidate_trace = tuple(trace.get("candidate_trace") or ())
         selected_paths = sorted({path for item in selected for path in item["paths"]})
         excluded_refs = tuple(
             {"memory_id": item["memory_id"], "title": item["content"][:80]}
@@ -1814,7 +2000,8 @@ class Engine:
             excluded_refs=excluded_refs[:10], minimum_budget=minimum_budget,
             truncated=excluded_count > 0, tokens_estimated=(chars + 3) // 4 if chars else 0,
             recall_path=tuple(selected_paths), degraded_layers=tuple(degraded),
-            layer_trace=layer_trace, baseline_order=baseline_order,
+            layer_trace=layer_trace, candidate_trace=candidate_trace,
+            baseline_order=baseline_order,
         )
 
     def record_outcome(

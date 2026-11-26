@@ -431,3 +431,62 @@ def test_live_adapter_and_continuity(tmp_path):
         "The wrist camera is heavy." in json.dumps(body)
         for body in bodies if body is not None
     ), "seeded Shiko memory never reached the restarted host request"
+
+
+
+def test_associative_recall_pipeline(tmp_path):
+    """Phase 4.4 — cues fan out, associations expand, and competition selects."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    old = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+    engine.register_entity("object", "shoes", entity_id="shoes")
+
+    events = {}
+    for index in range(12):
+        event_id = f"shoes-{index}"
+        _event(engine, f"shoe memory {index}", event_id=event_id, at=at if index < 5 else old)
+        events[index] = event_id
+
+    def memory(index, content, **kwargs):
+        return _memory(
+            engine, content, events[index], at=at if index < 5 else old,
+            subject="shoes" if index < 4 else None, **kwargs,
+        )
+
+    store = memory(0, "I saw running shoes at the store yesterday.", confidence=0.9)
+    child = memory(1, "My child needs a new pair of shoes.", confidence=0.85)
+    worn = memory(2, "The worn sole on my old boots is like the shoes.", confidence=0.8)
+    size = memory(3, "I recorded the shoe size as 42.", confidence=0.9)
+    jingle = memory(4, "The shoe commercial jingle is stuck in my head.", confidence=0.9)
+    for index in range(5, 12):
+        memory(index, f"unrelated workshop note {index}")
+
+    engine.add_association(store["memory_id"], worn["memory_id"], relation_type="semantic", weight=0.9)
+    engine.add_association(child["memory_id"], size["memory_id"], relation_type="semantic", weight=0.8)
+
+    trace: dict = {}
+    hits = engine.retrieve_candidates(
+        "I need new shoes", limit=10,
+        filters={
+            "time_start": datetime(2026, 11, 20, tzinfo=timezone.utc),
+            "time_end": datetime(2026, 11, 21, tzinfo=timezone.utc),
+            "association_hops": 2,
+            "session_cap": 0,
+        },
+        trace=trace,
+    )
+    ids = {item["memory_id"] for item in hits}
+    targets = {store["memory_id"], child["memory_id"], worn["memory_id"], size["memory_id"]}
+    assert targets <= ids
+    assert jingle["memory_id"] not in [item["memory_id"] for item in hits[:4]]
+    paths = {path for item in hits for path in item["paths"]}
+    assert {"lexical", "semantic", "temporal", "entity", "association"} <= paths
+    assert trace["candidate_trace"]
+    assert all("signals" in item and "evidence_ids" in item for item in trace["candidate_trace"])
+    assert any(item["kept"] for item in trace["candidate_trace"])
+
+    direct = engine.retrieve_candidates(store["memory_id"])
+    assert [item["memory_id"] for item in direct] == [store["memory_id"]]
+    assert "direct" in direct[0]["paths"]
+    assert engine.retrieve_candidates("zzzqx qqqzz nonsense") == []
+    engine.close()
