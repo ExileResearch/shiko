@@ -1618,7 +1618,15 @@ class Engine:
             entry["raw"][path] = max(float(entry["raw"].get(path, 0.0)), float(score))
             entry["score"] += 1.0 / (rrf_k + rank)
 
-        if query_text:
+        exact = self.get_memory(query_text) if query_text else None
+        if query_text and exact is not None:
+            before = len(hits)
+            add(query_text, "direct", 1.0)
+            layers["direct"] = {
+                "status": "completed", "elapsed_ms": 0.0,
+                "candidates": len(hits) - before,
+            }
+        elif query_text:
             def direct_candidates() -> list[str]:
                 return [query_text] if self.get_memory(query_text) is not None else []
 

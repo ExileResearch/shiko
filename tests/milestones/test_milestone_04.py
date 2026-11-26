@@ -11,6 +11,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from shiko import (
     Actor,
     ActorKind,
@@ -26,6 +28,8 @@ from shiko import (
 from shiko.adapters.hermes import ShikoProvider
 from shiko.embeddings import HashEmbedding
 from shiko.results import Status
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _engine(root: Path) -> Engine:
@@ -239,7 +243,7 @@ def test_fusion_and_prompt_assembly(tmp_path):
 
 
 
-def test_live_adapter_and_continuity(tmp_path):
+def test_provider_continuity(tmp_path):
     """Phase 4.3 — provider recall, status, sanitation and session rebinding."""
     home = tmp_path / "hermes-home"
     home.mkdir()
@@ -287,3 +291,143 @@ def test_live_adapter_and_continuity(tmp_path):
     assert provider._session_id == "session-2"
     provider.shutdown()
     assert engine.closed is True
+
+
+
+def test_adapter_inbox_spool(tmp_path):
+    """Phase 4.3 — a host event survives an unavailable engine and drains once."""
+    home = tmp_path / "spool-home"
+    home.mkdir()
+    provider = ShikoProvider()
+    provider.initialize("spool-1", hermes_home=str(home), platform="unit")
+    first_engine = provider.engine
+    assert first_engine is not None
+    first_engine.close()
+    provider._engine = None
+
+    provider.sync_turn(
+        "<shiko-memory>old</shiko-memory> The spooled camera note.", "",
+        session_id="spool-1",
+    )
+    assert provider._inbox_path is not None and provider._inbox_path.exists()
+    assert "The spooled camera note." in provider._inbox_path.read_text(encoding="utf-8")
+
+    provider.initialize("spool-2", hermes_home=str(home), platform="unit")
+    engine = provider.engine
+    assert engine is not None
+    contents = [item["content"] for item in engine.events()]
+    assert "The spooled camera note." in contents
+    assert not provider._inbox_path.exists()
+    provider.shutdown()
+
+
+def test_prefetch_warm_and_expiry(tmp_path):
+    """Phase 4.3 — queued recall is consumed once and expires without injection."""
+    home = tmp_path / "warm-home"
+    home.mkdir()
+    provider = ShikoProvider()
+    provider.initialize("warm-1", hermes_home=str(home), platform="unit")
+    engine = provider.engine
+    assert engine is not None
+    event = build_envelope(
+        "The wrist camera is heavy.", event_id="warm-event",
+        actor=Actor("alpha", ActorKind.OWNER), session_id="warm-1",
+        source_kind="user.message",
+    )
+    assert engine.capture(event).ok
+    engine.create_memory(MemoryDraft(
+        kind="semantic", content="The wrist camera is heavy.",
+        evidence=(EvidenceInput("warm-event"),),
+    ))
+
+    provider.queue_prefetch("camera", session_id="warm-1")
+    for _ in range(100):
+        if provider._warm:
+            break
+        time.sleep(0.01)
+    assert provider._warm
+    first = provider.prefetch("camera", session_id="warm-1")
+    assert first.startswith("<shiko-memory>")
+    assert not provider._warm  # the warm entry is consumed once
+
+    provider._prefetch_ttl = 0.01
+    provider.queue_prefetch("camera", session_id="warm-1")
+    for _ in range(100):
+        if provider._warm:
+            break
+        time.sleep(0.01)
+    time.sleep(0.05)
+    assert provider._take_warm("warm-1") is None  # expired, not injected as fresh
+    second = provider.prefetch("camera", session_id="warm-1")
+    assert second.startswith("<shiko-memory>")
+    assert provider.recall_status() is not None
+    provider.shutdown()
+
+
+@pytest.mark.host
+def test_live_adapter_and_continuity(tmp_path):
+    """Phase 4.3 — real Hermes host injects a seeded Shiko memory after restart."""
+    import json
+    import os
+    import shutil
+    import subprocess
+
+    if os.environ.get("SHIKO_LIVE") != "1":
+        pytest.skip("live Hermes parity: set SHIKO_LIVE=1")
+
+    agent_root = Path(os.environ.get("SHIKO_HERMES_AGENT_ROOT") or Path.home() / ".hermes" / "hermes-agent")
+    assert (agent_root / "run_agent.py").exists(), f"no Hermes checkout at {agent_root}"
+    candidates = sorted(
+        Path.home().glob(".hermes/installs/*/environments/*/venv/bin/python"),
+        key=lambda path: path.stat().st_mtime, reverse=True,
+    )
+    assert candidates, "no Hermes runtime interpreter found under ~/.hermes/installs"
+    python = candidates[0]
+
+    home = tmp_path / "host-home"
+    plugin = home / "plugins" / "shiko"
+    plugin.mkdir(parents=True)
+    shutil.copy(REPO_ROOT / "__init__.py", plugin / "__init__.py")
+    shutil.copy(REPO_ROOT / "plugin.yaml", plugin / "plugin.yaml")
+    shutil.copytree(REPO_ROOT / "shiko", plugin / "shiko")
+
+    root = home / "shiko"
+    engine = open_engine(root, "alpha", config=EngineConfig(embedder="hash"))
+    captured = engine.capture_text(
+        "The wrist camera is heavy.", event_id="host-seed",
+        session_id="host-seed", source_kind="seed",
+    )
+    assert captured.ok
+    engine.create_memory(MemoryDraft(
+        kind="semantic", content="The wrist camera is heavy.",
+        evidence=(EvidenceInput("host-seed"),), subject_kind="device", subject_id="camera",
+    ))
+    engine.close()
+
+    history = home / "history.json"
+    first_requests = home / "requests-first.json"
+    second_requests = home / "requests-second.json"
+    env = {
+        "HERMES_HOME": str(home), "SHIKO_HOME": str(root), "SHIKO_OWNER": "alpha",
+        "SHIKO_EMBEDDER": "hash", "PYTHONPATH": str(agent_root),
+        "HERMES_SKIP_UPDATE_CHECK": "1", "NO_COLOR": "1",
+    }
+
+    def drive(extra: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(python), str(REPO_ROOT / "tests" / "milestones" / "host_driver.py"),
+             "--session-id", "parity-session", "--provider", "shiko", *extra],
+            cwd=str(agent_root), env={**os.environ, **env},
+            capture_output=True, text=True, timeout=300, check=False,
+        )
+
+    first = drive(["--turn", "first", "--history-out", str(history), "--requests-out", str(first_requests)])
+    assert first.returncode == 0, first.stderr[-4000:]
+    second = drive(["--turn", "second", "--history-in", str(history), "--requests-out", str(second_requests)])
+    assert second.returncode == 0, second.stderr[-4000:]
+
+    bodies = json.loads(second_requests.read_text(encoding="utf-8"))
+    assert any(
+        "The wrist camera is heavy." in json.dumps(body)
+        for body in bodies if body is not None
+    ), "seeded Shiko memory never reached the restarted host request"

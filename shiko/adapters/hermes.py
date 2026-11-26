@@ -18,6 +18,7 @@ Two rules shape the implementation:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -104,6 +105,8 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         self._warm_lock = threading.Lock()
         self._last_recall_status = None
         self._prefetch_budget = int(os.environ.get("SHIKO_PREFETCH_TOKENS", "800") or 800)
+        self._prefetch_ttl = float(os.environ.get("SHIKO_PREFETCH_TTL", "30") or 30)
+        self._inbox_path: Path | None = None
 
     # -- identity -----------------------------------------------------------
 
@@ -154,6 +157,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
             Path(hermes_home).expanduser() / "shiko" if hermes_home else None
         )
         owner_id = resolve_owner_id(self._owner_hint or None, root=root)
+        self._inbox_path = Path(root) / "inbox.jsonl" if root is not None else None
         try:
             self._engine = Engine.open(
                 root,
@@ -163,6 +167,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
             )
             self._root = self._engine.root
             self._initialized = True
+            self._drain_inbox()
             self._emit(
                 Diagnostic(
                     "adapter.initialized",
@@ -275,7 +280,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         if entry is None:
             return None
         created, context, count = entry
-        if time.monotonic() - created > float(os.environ.get("SHIKO_PREFETCH_TTL", "30") or 30):
+        if time.monotonic() - created > self._prefetch_ttl:
             return None
         return context, count
 
@@ -404,17 +409,26 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
     ):
         if not self._primary:
             return None
+        clean = _sanitize(content)
+        if not clean:
+            return None
         if self._engine is None:
-            if not self._initialized:
+            if self._spool(clean, actor=actor, session_id=session_id,
+                           source_kind=source_kind, delegation_parent=delegation_parent,
+                           metadata=metadata):
+                self._report(
+                    "adapter.capture_spooled",
+                    "capture queued in the local inbox until the engine opens",
+                    {"source_kind": source_kind},
+                    Severity.WARNING,
+                )
+            elif not self._initialized:
                 self._report(
                     "adapter.not_initialized",
                     "capture skipped: the Shiko engine is not open",
                     {"source_kind": source_kind},
                     Severity.WARNING,
                 )
-            return None
-        clean = _sanitize(content)
-        if not clean:
             return None
         try:
             result = self._engine.capture_text(
@@ -438,6 +452,82 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
             if diagnostic.severity is Severity.ERROR:
                 self._last_error = diagnostic
         return result
+
+    def _spool(
+        self, content: str, *, actor: Actor, session_id: str, source_kind: str,
+        delegation_parent: str | None, metadata: dict[str, Any] | None,
+    ) -> bool:
+        if self._inbox_path is None:
+            return False
+        payload = {
+            "event_id": f"hermes:spool:{uuid.uuid4().hex}",
+            "content": content,
+            "actor": {"id": actor.id, "kind": actor.kind.value, "name": actor.display_name},
+            "session_id": session_id or self._session_id,
+            "source_kind": source_kind,
+            "delegation_parent": delegation_parent,
+            "metadata": metadata or {},
+        }
+        try:
+            self._inbox_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self._inbox_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return True
+        except OSError as exc:
+            self._report("adapter.inbox_failed", str(exc), {"path": str(self._inbox_path)})
+            return False
+
+    def _drain_inbox(self) -> None:
+        if self._engine is None or self._inbox_path is None or not self._inbox_path.exists():
+            return
+        rows: list[dict[str, Any]] = []
+        try:
+            for line in self._inbox_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict):
+                    rows.append(item)
+        except OSError:
+            return
+        drained = 0
+        for item in rows:
+            actor_data = item.get("actor") or {}
+            try:
+                actor = Actor(
+                    str(actor_data.get("id") or self._owner_id()),
+                    ActorKind(str(actor_data.get("kind") or "owner")),
+                    str(actor_data.get("name") or ""),
+                )
+                self._engine.capture_text(
+                    str(item.get("content") or ""),
+                    event_id=str(item.get("event_id") or f"hermes:spool:{uuid.uuid4().hex}"),
+                    actor=actor,
+                    session_id=str(item.get("session_id") or self._session_id),
+                    source_kind=str(item.get("source_kind") or "hermes.spool"),
+                    delegation_parent=item.get("delegation_parent"),
+                    metadata=item.get("metadata") or {},
+                )
+                drained += 1
+            except (ShikoError, OSError, ValueError):
+                continue
+        if drained:
+            try:
+                self._inbox_path.unlink()
+            except OSError:
+                pass
+            self._report(
+                "adapter.inbox_drained",
+                "captures from the local inbox were replayed",
+                {"count": drained}, Severity.INFO,
+            )
 
     def _emit(self, diagnostic: Diagnostic) -> None:
         if self._engine is not None:

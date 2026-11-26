@@ -28,11 +28,11 @@ models_dev:
 skills:
   creation_nudge_interval: 0
 memory:
-  provider: shiko_probe
+  provider: {provider}
   nudge_interval: 0
 plugins:
   enabled:
-    - shiko_probe
+    - {provider}
 compression:
   enabled: true
   threshold: 0.50
@@ -48,6 +48,7 @@ def main() -> int:
     parser.add_argument("--history-in", default="")
     parser.add_argument("--history-out", default="")
     parser.add_argument("--requests-out", default="")
+    parser.add_argument("--provider", default="shiko_probe")
     args = parser.parse_args()
 
     sys.path.insert(0, str(HERMES_AGENT_ROOT))
@@ -64,7 +65,7 @@ def main() -> int:
 
     result: dict = {"turn": args.turn, "session_id": args.session_id}
     with FakeLLMServer(script) as server:
-        write_hermes_home(home, server.base_url, extra_config=EXTRA_CONFIG)
+        write_hermes_home(home, server.base_url, extra_config=EXTRA_CONFIG.format(provider=args.provider))
         # The host enforces a 64K floor. Reported usage above the (floored) trigger
         # makes the preflight compressor reachable without a huge transcript.
         config_path = home / "config.yaml"
