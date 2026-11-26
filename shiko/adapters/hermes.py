@@ -129,7 +129,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
                 root,
                 owner_id,
                 display_name=kwargs.get("agent_name") or self._owner_hint,
-                config=EngineConfig(log_diagnostics=True),
+                config=EngineConfig(log_diagnostics=True, embedder="auto"),
             )
             self._root = self._engine.root
             self._initialized = True
