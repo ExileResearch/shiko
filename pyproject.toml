@@ -29,6 +29,8 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["build>=1.2", "pytest>=8"]
+# ONNX MiniLM on CPU. The core and its tests work without this extra.
+embeddings = ["fastembed>=0.9", "numpy>=1.26"]
 
 [project.urls]
 Repository = "https://github.com/exileresearch/shiko"

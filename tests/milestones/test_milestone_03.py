@@ -556,3 +556,85 @@ def test_episodes_across_turns_and_sessions(tmp_path):
     assert len(reopened.episodes()) == 4
     assert [item["episode_id"] for item in reopened.episodes(status="open")] == [open_episode["episode_id"]]
     reopened.close()
+
+
+# -- 3.4 ---------------------------------------------------------------------
+
+
+def test_embedding_and_vector_substrate(tmp_path):
+    """Phase 3.4 — dense vectors, FTS and hybrid search over canonical ids."""
+    from shiko.embeddings import FastEmbedProvider, HashEmbedding
+
+    engine = _engine(tmp_path)
+    camera_event = _capture(engine, "camera note", event_id="vec-1")
+    scale_event = _capture(engine, "scale note", event_id="vec-2")
+    motor_event = _capture(engine, "motor note", event_id="vec-3")
+
+    def memory(content: str, event_id: str):
+        return engine.create_memory(MemoryDraft(
+            kind="semantic", content=content, evidence=(EvidenceInput(event_id),),
+        ))
+
+    camera = memory("The wrist camera weighs 82 g.", camera_event.event_id)
+    scale = memory("The kitchen scale sits in the drawer.", scale_event.event_id)
+    motor = memory("We proposed the M2000 for the wrist.", motor_event.event_id)
+
+    stats = engine.vector_stats()
+    assert stats["provider"]["model_id"] == "hash" and stats["provider"]["dim"] == 256
+    assert stats["fts_rows"] == 3
+    assert stats["vectors"] == [{"model_id": "hash", "version": "hash.v1", "kind": "semantic", "count": 3}]
+
+    keyword = engine.keyword_search("M2000")
+    assert keyword[0]["memory_id"] == motor["memory_id"]
+    semantic = engine.semantic_search("wrist camera weighs")
+    assert semantic[0]["memory_id"] == camera["memory_id"]
+    hybrid = engine.hybrid_search("M2000 wrist")
+    hybrid_ids = [item["memory_id"] for item in hybrid]
+    assert motor["memory_id"] in hybrid_ids and camera["memory_id"] in hybrid_ids
+    assert len(hybrid_ids) == len(set(hybrid_ids))
+
+    vector = engine.memory_vector(camera["memory_id"])
+    assert vector is not None and vector["dim"] == 256 and len(vector["values"]) == 256
+    old_checksum = vector["checksum"]
+
+    engine.revise_memory(camera["memory_id"], "The wrist camera weighs 82 g on the kitchen scale.")
+    updated = engine.memory_vector(camera["memory_id"])
+    assert updated is not None and updated["checksum"] != old_checksum
+    assert any(item["memory_id"] == camera["memory_id"] for item in engine.keyword_search("kitchen"))
+
+    rebuilt = engine.rebuild_vectors()
+    assert rebuilt["status"] == "ok" and rebuilt["indexed"] == 3
+    assert engine.vector_stats()["vectors"][0]["count"] == 3
+
+    # A model version is an identity, not an overwrite.
+    engine.set_embedder(HashEmbedding(version="hash.v2"))
+    engine.rebuild_vectors()
+    versions = {item["version"]: item["count"] for item in engine.vector_stats()["vectors"]}
+    assert versions == {"hash.v1": 3, "hash.v2": 3}
+
+    engine.close()
+
+    if os.environ.get("SHIKO_LIVE") != "1":
+        pytest.skip("live ONNX MiniLM: set SHIKO_LIVE=1")
+    live_engine = _engine(tmp_path / "onnx")
+    note = _capture(live_engine, "camera note", event_id="onnx-1")
+    camera_live = live_engine.create_memory(MemoryDraft(
+        kind="semantic", content="The wrist camera weighs 82 g.",
+        evidence=(EvidenceInput(note.event_id),),
+    ))
+    other = _capture(live_engine, "scale note", event_id="onnx-2")
+    live_engine.create_memory(MemoryDraft(
+        kind="semantic", content="The kitchen scale sits in the drawer.",
+        evidence=(EvidenceInput(other.event_id),),
+    ))
+    provider = FastEmbedProvider()
+    live_engine.set_embedder(provider)
+    rebuilt_live = live_engine.rebuild_vectors()
+    assert rebuilt_live["dim"] == 384
+    results = live_engine.semantic_search("How heavy is the camera for the wrist?")
+    assert results[0]["memory_id"] == camera_live["memory_id"]
+    print("LIVE_VECTOR:" + json.dumps({
+        "model": provider.model_id, "dim": provider.dim, "version": provider.version,
+        "scores": results, "indexed": rebuilt_live["indexed"],
+    }))
+    live_engine.close()

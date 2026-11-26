@@ -248,6 +248,10 @@ def create_memory(
             conn, memory_id, "created", at=learned, policy_version=policy_version,
             detail={"kind": draft.kind, "revision": 1},
         )
+        conn.execute(
+            "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
+            (memory_id, draft.content),
+        )
     return get_memory(store, memory_id) or {}
 
 
@@ -303,6 +307,14 @@ def revise_memory(
             conn, memory_id, "revised", at=now, policy_version=policy_version,
             detail={"revision": revision, "source_event_id": source_event_id},
         )
+        updated = conn.execute(
+            "UPDATE memory_fts SET content=? WHERE memory_id=?", (content, memory_id)
+        ).rowcount
+        if not updated:
+            conn.execute(
+                "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
+                (memory_id, content),
+            )
     return revision
 
 

@@ -53,8 +53,12 @@ PROPERTY_GROUPS: tuple[dict, ...] = (
         "note": "typed weighted edges with their own dynamics",
     },
     {
-        "group": "vectors", "tables": (), "phase": "4.1", "status": "planned",
-        "note": "semantic, structural and sensory representations",
+        "group": "vectors", "tables": ("memory_vectors",), "phase": "3.4", "status": "present",
+        "note": "dense semantic vectors keyed by model, dimension and version; rebuildable",
+    },
+    {
+        "group": "lexical", "tables": ("memory_fts",), "phase": "3.4", "status": "present",
+        "note": "FTS5/BM25 index over canonical revision content",
     },
     {
         "group": "context", "tables": (), "phase": "8.1", "status": "planned",

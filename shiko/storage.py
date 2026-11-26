@@ -31,7 +31,7 @@ from .envelope import SourceEnvelope
 from .errors import StorageError
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -465,8 +465,41 @@ def _migration_6(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migration_7(conn: sqlite3.Connection) -> None:
+    """Vector representations and the lexical (FTS5) index."""
+    for statement in (
+        """
+        CREATE TABLE IF NOT EXISTS memory_vectors (
+            memory_id  TEXT NOT NULL REFERENCES canonical_memories(memory_id) ON DELETE CASCADE,
+            kind       TEXT NOT NULL,
+            model_id   TEXT NOT NULL,
+            dim        INTEGER NOT NULL,
+            version    TEXT NOT NULL,
+            vector     BLOB NOT NULL,
+            checksum   TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (memory_id, kind, model_id, version)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS memory_vectors_lookup ON memory_vectors (kind, model_id, version)",
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
+        USING fts5(memory_id UNINDEXED, content, tokenize='unicode61')
+        """,
+        """
+        INSERT INTO memory_fts (memory_id, content)
+        SELECT m.memory_id, r.content
+        FROM canonical_memories m
+        JOIN memory_revisions r ON r.memory_id = m.memory_id AND r.revision = m.current_revision
+        WHERE NOT EXISTS (SELECT 1 FROM memory_fts f WHERE f.memory_id = m.memory_id)
+        """,
+    ):
+        conn.execute(statement)
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
+    _migration_7,
 )
 
 

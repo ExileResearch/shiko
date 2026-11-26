@@ -44,6 +44,12 @@ from .extraction import (
     StructuredExtractor,
 )
 from .episodes import EpisodeError
+from .embeddings import (
+    EmbeddingProvider,
+    FastEmbedProvider,
+    HashEmbedding,
+    cosine,
+)
 from .backends import OpenAIBackend, RecordedBackend, backend_from_env
 from .llm_config import (
     ConfigError,
@@ -99,6 +105,10 @@ __all__ = [
     "Rejection",
     "StructuredExtractor",
     "EpisodeError",
+    "EmbeddingProvider",
+    "FastEmbedProvider",
+    "HashEmbedding",
+    "cosine",
     "OpenAIBackend",
     "RecordedBackend",
     "backend_from_env",

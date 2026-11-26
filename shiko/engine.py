@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -32,6 +33,15 @@ from .envelope import (
     Subject,
     Visibility,
     build_envelope,
+)
+from .embeddings import (
+    EmbeddingProvider,
+    FastEmbedProvider,
+    HashEmbedding,
+    cosine,
+    pack_vector,
+    unpack_vector,
+    vector_checksum,
 )
 from .errors import EngineClosedError, ShikoError, StorageError
 from .episodes import (
@@ -121,6 +131,8 @@ class EngineConfig:
     pipeline_max_delay_ms: int = 1500
     pipeline_coalesce_at: int = 50
     pipeline_batch_size: int = 20
+    embedder: str | None = None
+    embed_model: str = "sentence-transformers/all-MiniLM-L6-v2"
 
 
 def default_root() -> Path:
@@ -181,6 +193,25 @@ class Engine:
             batch_size=config.pipeline_batch_size,
         )
         self._extractor: object = StructuredExtractor()
+        self._embedder: EmbeddingProvider | None = None
+        self._embedder_error: str | None = None
+        choice = (config.embedder or os.environ.get("SHIKO_EMBEDDER") or "hash").strip().lower()
+        try:
+            if choice in {"none", "off", "disabled"}:
+                self._embedder = None
+            elif choice == "fastembed":
+                self._embedder = FastEmbedProvider(model_name=config.embed_model)
+            elif choice == "auto":
+                try:
+                    self._embedder = FastEmbedProvider(model_name=config.embed_model)
+                except Exception as exc:
+                    self._embedder = HashEmbedding()
+                    self._embedder_error = str(exc)
+            else:
+                self._embedder = HashEmbedding()
+        except Exception as exc:  # an unavailable encoder is a degraded path
+            self._embedder = None
+            self._embedder_error = str(exc)
 
     # -- construction -------------------------------------------------------
 
@@ -386,7 +417,9 @@ class Engine:
     def create_memory(self, draft: MemoryDraft, *, policy_version: str = DEFAULT_POLICY) -> dict[str, Any]:
         """Record an interpretation with its evidence, classifications and affect."""
         self._ensure_open()
-        return create_memory(self._store, draft, policy_version=policy_version)
+        memory = create_memory(self._store, draft, policy_version=policy_version)
+        self._index_memory_safe(memory["memory_id"])
+        return memory
 
     def revise_memory(
         self, memory_id: str, content: str, *, policy_version: str = DEFAULT_POLICY,
@@ -402,6 +435,7 @@ class Engine:
         )
         memory = get_memory(self._store, memory_id) or {}
         memory["appended_revision"] = revision
+        self._index_memory_safe(memory_id)
         return memory
 
     def get_memory(self, memory_id: str) -> dict[str, Any] | None:
@@ -584,6 +618,7 @@ class Engine:
             memory_id = str(memory["memory_id"])
             accepted.append(memory_id)
             self._record_candidate(run_id, event_id, name, version, candidate, memory_id, None)
+            self._index_memory_safe(memory_id)
 
         for rejection in rejected:
             self._record_candidate(
@@ -719,11 +754,13 @@ class Engine:
     ) -> dict[str, Any]:
         """Create a derived memory that inherits its parents' evidence roots."""
         self._ensure_open()
-        return derive_memory(
+        memory = derive_memory(
             self._store, parent_memory_ids, content=content, kind=kind, method=method,
             policy_version=policy_version, classifications=classifications,
             subject_kind=subject_kind, subject_id=subject_id,
         )
+        self._index_memory_safe(memory["memory_id"])
+        return memory
 
     # -- episodes -----------------------------------------------------------
 
@@ -773,6 +810,172 @@ class Engine:
     def episode_for_session(self, session_id: str) -> dict[str, Any] | None:
         self._ensure_open()
         return episode_for_session_record(self._store, session_id)
+
+    @property
+    def embedder(self) -> EmbeddingProvider | None:
+        return self._embedder
+
+    def set_embedder(self, provider: EmbeddingProvider | None) -> None:
+        """Swap the encoder; vectors keep their model identity in the store."""
+        self._embedder = provider
+        self._embedder_error = None if provider is not None else "embedder disabled"
+
+    def index_memory(self, memory_id: str) -> dict[str, Any]:
+        """Compute and store the current revision's semantic vector."""
+        self._ensure_open()
+        provider = self._embedder
+        if provider is None:
+            raise ShikoError("no embedding provider is configured")
+        memory = get_memory(self._store, memory_id)
+        if memory is None:
+            raise RecordError("index references an unknown memory", detail={"memory_id": memory_id})
+        content = memory["revisions"][-1]["content"]
+        vector = provider.embed([content])[0]
+        blob = pack_vector(vector)
+        checksum = vector_checksum(blob)
+        with self._store.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_vectors
+                    (memory_id, kind, model_id, dim, version, vector, checksum, created_at)
+                VALUES (?, 'semantic', ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(memory_id, kind, model_id, version) DO UPDATE SET
+                    dim=excluded.dim, vector=excluded.vector, checksum=excluded.checksum,
+                    created_at=excluded.created_at
+                """,
+                (memory_id, provider.model_id, int(provider.dim), provider.version,
+                 blob, checksum, _utc_iso()),
+            )
+        return {
+            "memory_id": memory_id, "dim": provider.dim, "model_id": provider.model_id,
+            "version": provider.version, "checksum": checksum,
+        }
+
+    def _index_memory_safe(self, memory_id: str) -> None:
+        if self._embedder is None:
+            return
+        try:
+            self.index_memory(memory_id)
+        except Exception as exc:
+            self._diagnostics.emit(Diagnostic(
+                "vector.index_failed", f"memory stored without a vector: {exc}", Severity.WARNING,
+                {"memory_id": memory_id},
+            ))
+
+    def memory_vector(self, memory_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        provider = self._embedder
+        if provider is None:
+            return None
+        row = self._store.read_one(
+            "SELECT memory_id, kind, model_id, dim, version, vector, checksum "
+            "FROM memory_vectors WHERE memory_id=? AND model_id=? AND version=?",
+            (memory_id, provider.model_id, provider.version),
+        )
+        if row is None:
+            return None
+        return {
+            "memory_id": row[0], "kind": row[1], "model_id": row[2], "dim": int(row[3]),
+            "version": row[4], "values": unpack_vector(row[5], int(row[3])), "checksum": row[6],
+        }
+
+    def rebuild_vectors(self) -> dict[str, Any]:
+        """Recompute the current provider's vectors for every memory."""
+        self._ensure_open()
+        provider = self._embedder
+        if provider is None:
+            return {"status": "unavailable", "indexed": 0, "failed": 0}
+        rows = self._store.read("SELECT memory_id FROM canonical_memories ORDER BY memory_id")
+        with self._store.transaction() as conn:
+            conn.execute(
+                "DELETE FROM memory_vectors WHERE model_id=? AND version=?",
+                (provider.model_id, provider.version),
+            )
+        indexed = failed = 0
+        for (memory_id,) in rows:
+            try:
+                self.index_memory(memory_id)
+                indexed += 1
+            except Exception:
+                failed += 1
+        return {
+            "status": "ok" if not failed else "degraded",
+            "indexed": indexed, "failed": failed,
+            "model_id": provider.model_id, "version": provider.version, "dim": provider.dim,
+        }
+
+    def semantic_search(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        self._ensure_open()
+        provider = self._embedder
+        if provider is None or not str(query or "").strip():
+            return []
+        vector = provider.embed([query])[0]
+        rows = self._store.read(
+            "SELECT memory_id, dim, vector FROM memory_vectors "
+            "WHERE kind='semantic' AND model_id=? AND version=?",
+            (provider.model_id, provider.version),
+        )
+        scored = [
+            {"memory_id": row[0], "score": cosine(vector, unpack_vector(row[2], int(row[1])))}
+            for row in rows
+        ]
+        scored.sort(key=lambda item: item["score"], reverse=True)
+        return scored[: max(1, int(limit))]
+
+    def keyword_search(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        self._ensure_open()
+        tokens = [token for token in re.findall(r"[a-z0-9_]+", str(query or "").lower()) if token]
+        if not tokens:
+            return []
+        match = " OR ".join(f'"{token}"' for token in tokens)
+        rows = self._store.read(
+            "SELECT memory_id, bm25(memory_fts) FROM memory_fts "
+            "WHERE memory_fts MATCH ? ORDER BY bm25(memory_fts) LIMIT ?",
+            (match, int(limit)),
+        )
+        return [{"memory_id": row[0], "score": -float(row[1])} for row in rows]
+
+    def hybrid_search(
+        self, query: str, *, limit: int = 10, rrf_k: int = 60,
+    ) -> list[dict[str, Any]]:
+        """Fuse lexical and semantic rankings by canonical id with RRF."""
+        self._ensure_open()
+        fused: dict[str, dict[str, Any]] = {}
+        for source, results in (
+            ("semantic", self.semantic_search(query, limit=limit * 2)),
+            ("lexical", self.keyword_search(query, limit=limit * 2)),
+        ):
+            for rank, item in enumerate(results, start=1):
+                entry = fused.setdefault(
+                    item["memory_id"],
+                    {"memory_id": item["memory_id"], "score": 0.0, "sources": []},
+                )
+                entry["score"] += 1.0 / (rrf_k + rank)
+                entry["sources"].append(source)
+        ranked = sorted(fused.values(), key=lambda item: item["score"], reverse=True)
+        return ranked[: max(1, int(limit))]
+
+    def vector_stats(self) -> dict[str, Any]:
+        self._ensure_open()
+        provider = self._embedder
+        rows = self._store.read(
+            "SELECT model_id, version, kind, COUNT(*) FROM memory_vectors "
+            "GROUP BY model_id, version, kind ORDER BY model_id, version"
+        )
+        fts = self._store.read_one("SELECT COUNT(*) FROM memory_fts")
+        memories = self._store.read_one("SELECT COUNT(*) FROM canonical_memories")
+        return {
+            "provider": None if provider is None else {
+                "model_id": provider.model_id, "dim": provider.dim, "version": provider.version,
+            },
+            "error": self._embedder_error,
+            "vectors": [
+                {"model_id": row[0], "version": row[1], "kind": row[2], "count": int(row[3])}
+                for row in rows
+            ],
+            "fts_rows": int(fts[0]) if fts else 0,
+            "memory_count": int(memories[0]) if memories else 0,
+        }
 
     def attach_artifact(
         self, event_id: str, source: str | Path | bytes, *, media_type: str, name: str = "",
