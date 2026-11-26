@@ -19,13 +19,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, Mapping
 
 from .backends import BackendError, CompletionBackend
 from .errors import ShikoError
 from .records import MEMORY_KINDS, artifacts_for_event
 from .results import Diagnostic, Severity
+from .temporal import parse_datetime, resolve_relative_time
 
 EPISTEMIC_TYPES = frozenset({
     "observation", "fact", "belief", "inference", "hypothesis", "simulation", "reported",
@@ -33,7 +35,7 @@ EPISTEMIC_TYPES = frozenset({
 MODALITIES = frozenset({"text", "vision", "audio", "sensor", "mixed"})
 SCOPES = frozenset({"internal", "user", "shared", "environmental", "external"})
 MAX_CONTENT = 4000
-PROMPT_VERSION = "extract.v2"
+PROMPT_VERSION = "extract.v3"
 
 NEGATION_CUES = frozenset({
     "not", "no", "never", "none", "nobody", "nothing", "without",
@@ -57,10 +59,14 @@ Return ONLY a JSON array. Each element is an object with these fields:
   negated: true when the claim is denied or doubted, never the opposite claim
   quoted_speaker: the person or system being quoted, or null
   confidence: 0.0 to 1.0, or null
+  event_time: ISO 8601 timestamp for when the claim happened, or null
 
 Rules:
 - Copy quote character-for-character from the observation. Never paraphrase the quote.
 - span must be the offsets of that quote.
+- Resolve relative time expressions ("tomorrow at 2pm", "3 days ago") to an absolute
+  ISO 8601 timestamp using the Observation time below. If the observation has no
+  time cue, use null; never invent a time from the wall clock.
 - One claim per object. Do not merge two devices, two people or two tenses.
 - A proposal is a hypothesis; an installed or measured value is a fact.
 - A quoted statement is "reported" and keeps its speaker; do not restate it as fact.
@@ -74,7 +80,7 @@ Observation: "I doubt the NEMA17 will hold."
 Output: [{"quote": "I doubt the NEMA17 will hold", "content": "The NEMA17 may not hold",
 "kind": "semantic", "epistemic": "belief", "modality": "text", "scope": "internal",
 "subject": {"kind": "device", "id": "nema17"}, "span": [0, 28], "negated": true,
-"quoted_speaker": null, "confidence": 0.7}]
+"quoted_speaker": null, "confidence": 0.7, "event_time": null}]
 """
 
 
@@ -96,6 +102,8 @@ class Candidate:
     negated: bool = False
     quoted_speaker: str | None = None
     confidence: float | None = None
+    event_time: datetime | None = None
+    time_basis: str | None = None
     extraction: str = "generative"
 
     def __post_init__(self) -> None:
@@ -110,6 +118,13 @@ class Candidate:
             object.__setattr__(self, "quoted_speaker", str(self.quoted_speaker).strip() or None)
         if self.confidence is not None:
             object.__setattr__(self, "confidence", float(self.confidence))
+        if self.event_time is not None:
+            parsed = parse_datetime(self.event_time)
+            if parsed is None:
+                raise ValueError("event_time must be an ISO 8601 timestamp")
+            object.__setattr__(self, "event_time", parsed)
+        if self.time_basis is not None:
+            object.__setattr__(self, "time_basis", str(self.time_basis).strip() or None)
 
     def content_sha256(self) -> str:
         return hashlib.sha256(self.content.encode("utf-8")).hexdigest()
@@ -122,6 +137,8 @@ class Candidate:
             "span": list(self.span) if self.span else None, "quote": self.quote,
             "negated": self.negated, "quoted_speaker": self.quoted_speaker,
             "confidence": self.confidence, "extraction": self.extraction,
+            "event_time": self.event_time.isoformat() if self.event_time else None,
+            "time_basis": self.time_basis,
         }
 
 
@@ -213,7 +230,7 @@ class GenerativeExtractor:
     """Ask a completion backend for claims, then validate every one."""
 
     name = "generative"
-    version = "2"
+    version = "3"
 
     def __init__(self, backend: CompletionBackend, *, timeout: float = 30.0) -> None:
         self.backend = backend
@@ -222,7 +239,8 @@ class GenerativeExtractor:
     def extract(self, event: Mapping[str, Any]) -> ExtractionOutcome:
         prompt = (
             PROMPT
-            + f"\nObservation ({event.get('content_type', 'text/plain')}, from "
+            + f"\nObservation time: {event.get('observed_at', 'unknown')}\n"
+            + f"Observation ({event.get('content_type', 'text/plain')}, from "
               f"{event.get('actor_kind', 'user')}):\n{event.get('content', '')}\n"
         )
         return self._run(prompt, event, prompt_version=PROMPT_VERSION)
@@ -238,6 +256,7 @@ class GenerativeExtractor:
             "- Set negated true and write content as the claim that is denied or doubted.\n"
             "- One claim per object; do not repeat claims that are already covered.\n"
             f"Missed sentences:\n{missed}\n"
+            f"Observation time: {event.get('observed_at', 'unknown')}\n"
             f"Observation ({event.get('content_type', 'text/plain')}, from "
             f"{event.get('actor_kind', 'user')}):\n{event.get('content', '')}\n"
         )
@@ -335,6 +354,32 @@ def validate_candidate(event: Mapping[str, Any], candidate: Candidate, *, artifa
         # silently dropped. The quote is the anchor, so a cue there must be marked.
         return "negation_not_marked"
     return None
+
+
+def ground_candidate_time(
+    candidate: Candidate, text: str, anchor: datetime,
+) -> Candidate:
+    """Attach an absolute ``event_time`` without inventing an ambiguous one.
+
+    A model-provided timestamp wins. Otherwise a clear expression in the quote
+    (or span) is resolved against the source event's ``observed_at``. If there is
+    no cue, the source event timestamp is the honest fallback; if there are
+    multiple conflicting expressions, the fallback is labelled ambiguous.
+    """
+    if candidate.event_time is not None:
+        return replace(candidate, time_basis=candidate.time_basis or "model")
+    if candidate.quote:
+        evidence = candidate.quote
+    elif candidate.span:
+        start, end = candidate.span
+        evidence = text[max(0, start):max(0, end)]
+    else:
+        evidence = ""
+    resolved, basis = resolve_relative_time(evidence, anchor)
+    if resolved is not None:
+        return replace(candidate, event_time=resolved, time_basis=basis or "relative")
+    fallback_basis = "source_event_ambiguous" if basis == "ambiguous" else "source_event"
+    return replace(candidate, event_time=anchor, time_basis=fallback_basis)
 
 
 def locate_quote(text: str, quote: str) -> tuple[int, int] | None:
@@ -450,6 +495,14 @@ def _candidate_from_mapping(data: Mapping[str, Any], *, extraction: str) -> Cand
         if not (isinstance(span, (list, tuple)) and len(span) == 2):
             raise ValueError("span must be [start, end]")
         span = (int(span[0]), int(span[1]))
+    raw_event_time = data.get("event_time")
+    event_time = None
+    time_basis = None
+    if raw_event_time not in (None, ""):
+        event_time = parse_datetime(raw_event_time)
+        if event_time is None:
+            raise ValueError("event_time must be an ISO 8601 timestamp")
+        time_basis = "model"
     return Candidate(
         content=str(data.get("content") or ""),
         kind=str(data.get("kind") or ""),
@@ -463,6 +516,8 @@ def _candidate_from_mapping(data: Mapping[str, Any], *, extraction: str) -> Cand
         negated=bool(data.get("negated") or False),
         quoted_speaker=str(data["quoted_speaker"]) if data.get("quoted_speaker") else None,
         confidence=float(data["confidence"]) if data.get("confidence") is not None else None,
+        event_time=event_time,
+        time_basis=time_basis,
         extraction=extraction,
     )
 
@@ -505,6 +560,7 @@ __all__ = [
     "PROMPT_VERSION",
     "Rejection",
     "StructuredExtractor",
+    "ground_candidate_time",
     "parse_claims",
     "validate_candidate",
     "locate_quote",

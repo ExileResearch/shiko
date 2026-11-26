@@ -1,14 +1,15 @@
 """Milestone 3 — acquisition, episodes and provenance.
 
 Phase 3.1 is implemented here: structured and generative extraction with span,
-modality, subject, epistemic type, scope, negation and quotation attribution.
-Phases 3.2–3.4 add their entry points alongside it as they are implemented.
+modality, subject, epistemic type, scope, negation, quotation attribution and
+absolute temporal grounding. Phases 3.2–3.6 add their entry points alongside it.
 """
 
 from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -338,9 +339,80 @@ def test_candidate_extraction(tmp_path):
     live_engine.close()
 
 
+def test_extraction_temporal_grounding(tmp_path):
+    """Phase 3.1 follow-on — relative time resolves against the source event."""
+    anchor = datetime(2026, 11, 24, 9, 0, tzinfo=timezone.utc)
+    engine = _engine(tmp_path)
+    text = (
+        "I will call Robin tomorrow at 2pm. "
+        "The camera is heavy. "
+        "I measured it 3 days ago. "
+        "The test ran on 2026-11-20. "
+        "The demo is scheduled."
+    )
+    envelope = build_envelope(
+        text, event_id="time-1", actor=Actor("alpha", ActorKind.OWNER),
+        session_id="s1", source_kind="user.message", observed_at=anchor,
+    )
+    captured = engine.capture(envelope)
+    assert captured.ok
+
+    def span(phrase: str) -> list[int]:
+        start = text.index(phrase)
+        return [start, start + len(phrase)]
+
+    claims = [
+        {
+            "content": "I will call Robin tomorrow at 2pm.",
+            "quote": "I will call Robin tomorrow at 2pm", "span": span("I will call Robin tomorrow at 2pm"),
+            "kind": "commitment", "epistemic": "fact",
+        },
+        {
+            "content": "The camera is heavy.",
+            "quote": "The camera is heavy", "span": span("The camera is heavy"),
+            "kind": "semantic", "epistemic": "fact",
+        },
+        {
+            "content": "The measurement was taken 3 days ago.",
+            "quote": "I measured it 3 days ago", "span": span("I measured it 3 days ago"),
+            "kind": "episodic", "epistemic": "observation",
+        },
+        {
+            "content": "The test ran on 2026-11-20.",
+            "quote": "The test ran on 2026-11-20", "span": span("The test ran on 2026-11-20"),
+            "kind": "episodic", "epistemic": "observation",
+        },
+        {
+            "content": "The demo is scheduled.",
+            "quote": "The demo is scheduled", "span": span("The demo is scheduled"),
+            "kind": "commitment", "epistemic": "fact",
+            "event_time": "2026-12-01T10:00:00Z",
+        },
+    ]
+    backend = RecordedBackend([json.dumps(claims)])
+    result = engine.extract_event(
+        captured.event_id, extractor=GenerativeExtractor(backend, timeout=5)
+    )
+    assert result.status == "succeeded", result.to_dict()
+    assert len(result.accepted) == 5
+    assert backend.calls == 1
+    assert "Observation time: 2026-11-24T09:00:00Z" in backend.prompts[0]
+
+    by_content = {_content(item): item for item in engine.memories()}
+    assert by_content["I will call Robin tomorrow at 2pm."]["temporal"]["event_time"] == "2026-11-25T14:00:00Z"
+    assert by_content["The camera is heavy."]["temporal"]["event_time"] == "2026-11-24T09:00:00Z"
+    assert by_content["The measurement was taken 3 days ago."]["temporal"]["event_time"] == "2026-11-21T00:00:00Z"
+    assert by_content["The test ran on 2026-11-20."]["temporal"]["event_time"] == "2026-11-20T00:00:00Z"
+    assert by_content["The demo is scheduled."]["temporal"]["event_time"] == "2026-12-01T10:00:00Z"
+
+    detail = engine.extraction_runs(event_id=captured.event_id)[0]["detail"]
+    assert detail["time_basis"] == {
+        "relative": 2, "source_event": 1, "explicit": 1, "model": 1,
+    }
+    engine.close()
+
+
 # -- 3.2 ---------------------------------------------------------------------
-
-
 def test_identity_and_evidence_lineage(tmp_path):
     """Phase 3.2 — roots, delegation and ambiguous entity names survive."""
     engine = _engine(tmp_path)
@@ -487,8 +559,8 @@ def test_ingestion_extraction_stage(tmp_path):
         len(engine.get_memory(memory_id)["revisions"]) for memory_id in original_ids
     ]
 
-    class VersionThree(GenerativeExtractor):
-        version = "3"
+    class VersionFour(GenerativeExtractor):
+        version = "4"
 
     v3_claims = [
         {"content": "The arm uses a three-to-one gearing.", "quote": "The arm uses a 3:1 gearing.",
@@ -499,7 +571,7 @@ def test_ingestion_extraction_stage(tmp_path):
          "kind": "semantic", "epistemic": "hypothesis", "span": [0, 22]},
     ]
     backfill = engine.backfill_extraction(
-        extractor=VersionThree(
+        extractor=VersionFour(
             RecordedBackend([json.dumps([item]) for item in v3_claims]), timeout=5,
         )
     )
@@ -510,7 +582,7 @@ def test_ingestion_extraction_stage(tmp_path):
         assert len(engine.get_memory(memory_id)["revisions"]) == revisions
     runs = engine.extraction_runs()
     versions = {run["extractor_version"] for run in runs}
-    assert {"2", "3"} <= versions
+    assert {"3", "4"} <= versions
 
     engine.close()
     engine = _engine(tmp_path)

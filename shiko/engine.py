@@ -16,12 +16,13 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from ._version import __version__
 from .archive import Archive
@@ -62,6 +63,7 @@ from .extraction import (
     GenerativeExtractor,
     Rejection,
     StructuredExtractor,
+    ground_candidate_time,
     locate_quote,
     negation_gaps,
     validate_candidate,
@@ -601,6 +603,8 @@ class Engine:
         accepted: list[str] = []
         rejected: list[Rejection] = list(outcome.rejected)
         model_id = (outcome.detail or {}).get("model_id") or _model_id(active)
+        event_text = str(event.get("content") or "")
+        anchor = _parse_iso(str(event["observed_at"]))
 
         def prepare(items: Any) -> list[Candidate]:
             ready: list[Candidate] = []
@@ -610,9 +614,10 @@ class Engine:
                     rejected.append(Rejection(candidate.content, reason))
                     continue
                 if candidate.quote:
-                    located = locate_quote(str(event.get("content") or ""), candidate.quote)
+                    located = locate_quote(event_text, candidate.quote)
                     if located is not None:
                         candidate = replace(candidate, span=located)
+                candidate = ground_candidate_time(candidate, event_text, anchor)
                 ready.append(candidate)
             return ready
 
@@ -684,13 +689,13 @@ class Engine:
                 classifications=tuple(classifications),
                 subject_kind=candidate.subject_kind,
                 subject_id=candidate.subject_id,
-                event_time=_parse_iso(event["observed_at"]),
+                event_time=candidate.event_time,
                 modality=candidate.modality,
                 confidence=candidate.confidence,
                 metadata={
                     "extractor": name, "extractor_version": version, "run_id": run_id,
                     "quoted_speaker": candidate.quoted_speaker, "negated": candidate.negated,
-                    "confidence": candidate.confidence,
+                    "confidence": candidate.confidence, "time_basis": candidate.time_basis,
                 },
             )
             memory = create_memory(self._store, draft, policy_version=f"extract:{name}.{version}")
@@ -706,11 +711,16 @@ class Engine:
             )
 
         detail = dict(outcome.detail or {})
+        time_basis_counts: dict[str, int] = {}
+        for candidate in prepared:
+            basis = candidate.time_basis or "unknown"
+            time_basis_counts[basis] = time_basis_counts.get(basis, 0) + 1
         detail.update({
             "accepted": len(accepted), "rejected": len(rejected),
             "repair_calls": repair_calls,
             "negation_gaps_before": len(gaps_before),
             "negation_gaps_after": len(gaps_after),
+            "time_basis": time_basis_counts,
         })
         if repair_error:
             detail["repair_error"] = repair_error
@@ -749,8 +759,8 @@ class Engine:
                     (candidate_id, run_id, event_id, memory_id, extractor, extractor_version,
                      content, content_sha256, kind, epistemic, modality, scope, subject_kind,
                      subject_id, span_start, span_end, negated, quoted_speaker, confidence,
-                     status, reason, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     event_time, time_basis, status, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id("cand"), run_id, event_id, memory_id, extractor, version,
@@ -760,6 +770,8 @@ class Engine:
                     candidate.span[0] if candidate.span else None,
                     candidate.span[1] if candidate.span else None,
                     int(candidate.negated), candidate.quoted_speaker, candidate.confidence,
+                    candidate.event_time.isoformat() if candidate.event_time else None,
+                    candidate.time_basis,
                     "accepted" if memory_id else "rejected", reason, _utc_iso(),
                 ),
             )
@@ -990,9 +1002,11 @@ class Engine:
             return []
         vector = provider.embed([query])[0]
         rows = self._store.read(
-            "SELECT memory_id, dim, vector FROM memory_vectors "
-            "WHERE kind='semantic' AND model_id=? AND version=?",
-            (provider.model_id, provider.version),
+            "SELECT v.memory_id, v.dim, v.vector FROM memory_vectors v "
+            "JOIN canonical_memories m ON m.memory_id=v.memory_id "
+            "WHERE v.kind='semantic' AND v.model_id=? AND v.version=? "
+            "AND m.owner_id=? AND m.status='active'",
+            (provider.model_id, provider.version, self.owner_id),
         )
         scored = [
             {"memory_id": row[0], "score": cosine(vector, unpack_vector(row[2], int(row[1])))}
@@ -1007,12 +1021,27 @@ class Engine:
         if not tokens:
             return []
         match = " OR ".join(f'"{token}"' for token in tokens)
-        rows = self._store.read(
-            "SELECT memory_id, bm25(memory_fts) FROM memory_fts "
-            "WHERE memory_fts MATCH ? ORDER BY bm25(memory_fts) LIMIT ?",
-            (match, int(limit)),
-        )
-        return [{"memory_id": row[0], "score": -float(row[1])} for row in rows]
+        try:
+            rows = self._store.read(
+                "SELECT memory_fts.memory_id, bm25(memory_fts) FROM memory_fts "
+                "JOIN canonical_memories m ON m.memory_id=memory_fts.memory_id "
+                "WHERE m.owner_id=? AND m.status='active' AND memory_fts MATCH ? "
+                "ORDER BY bm25(memory_fts) LIMIT ?",
+                (self.owner_id, match, int(limit)),
+            )
+            return [{"memory_id": row[0], "score": -float(row[1])} for row in rows]
+        except sqlite3.OperationalError:
+            # A malformed FTS expression must not turn an otherwise useful
+            # lexical path into an empty result.
+            pattern = f"%{str(query).strip()}%"
+            rows = self._store.read(
+                "SELECT m.memory_id, 0.0 FROM canonical_memories m "
+                "JOIN memory_revisions r ON r.memory_id=m.memory_id AND r.revision=m.current_revision "
+                "WHERE m.owner_id=? AND m.status='active' AND r.content LIKE ? "
+                "ORDER BY m.created_at DESC LIMIT ?",
+                (self.owner_id, pattern, int(limit)),
+            )
+            return [{"memory_id": row[0], "score": float(row[1])} for row in rows]
 
     def hybrid_search(
         self, query: str, *, limit: int = 10, rrf_k: int = 60,
@@ -1435,21 +1464,211 @@ class Engine:
 
     # -- later milestones ---------------------------------------------------
 
-    def recall(self, query: str, *, limit: int = 8, budget_tokens: int = 800) -> RecallResult:
-        """No candidate path exists yet; say so explicitly instead of returning empty."""
+    def retrieve_candidates(
+        self, query: str, *, limit: int = 20, filters: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return candidate memories from every enabled 4.1 pathway.
+
+        This is the candidate stage, not the fused recall band. Each hit carries
+        the pathways that found it; 4.2 adds RRF, deadlines and the envelope.
+        Filters are applied before a candidate is admitted, including owner,
+        status and evidence visibility.
+        """
         self._ensure_open()
-        diagnostic = Diagnostic(
-            "recall.not_implemented",
-            "retrieval arrives in milestone 4; no lexical, semantic or graph path is configured",
-            Severity.WARNING,
-            {"query_length": len(query or ""), "limit": limit, "budget_tokens": budget_tokens},
+        spec = dict(filters or {})
+        status = str(spec.get("status") or "active")
+        kinds = spec.get("kind")
+        if isinstance(kinds, str):
+            kinds = {kinds}
+        kinds = {str(item) for item in kinds} if kinds else None
+        classification = spec.get("classification")
+        entity_id = spec.get("entity_id")
+        min_confidence = spec.get("min_confidence")
+        verification = spec.get("verification_status")
+        visibility = spec.get("visibility")
+        time_start = _optional_time(spec.get("time_start"))
+        time_end = _optional_time(spec.get("time_end"))
+        query_text = str(query or "").strip()
+
+        def matches(memory: dict[str, Any]) -> bool:
+            if memory.get("owner_id") != self.owner_id or memory.get("status") != status:
+                return False
+            if kinds and memory.get("kind") not in kinds:
+                return False
+            if classification:
+                axis, value = classification
+                if not any(
+                    item.get("axis") == axis and item.get("value") == value
+                    for item in memory.get("classifications", [])
+                ):
+                    return False
+            if entity_id:
+                refs = entities_for_memory(self._store, memory["memory_id"])
+                if not any(item.get("entity_id") == entity_id for item in refs):
+                    return False
+            if min_confidence is not None:
+                confidence = memory.get("confidence")
+                if confidence is None or float(confidence) < float(min_confidence):
+                    return False
+            if verification is not None and memory.get("verification_status") != verification:
+                return False
+            temporal = memory.get("temporal") or {}
+            event_time = _optional_time(temporal.get("event_time"))
+            if time_start is not None and (event_time is None or event_time < time_start):
+                return False
+            if time_end is not None and (event_time is None or event_time > time_end):
+                return False
+            evidence = memory.get("evidence") or []
+            if not evidence:
+                return False
+            visible = False
+            for link in evidence:
+                row = self._store.read_one(
+                    "SELECT owner_id, visibility FROM source_events WHERE event_id=?",
+                    (link["event_id"],),
+                )
+                if row is None or row[0] != self.owner_id:
+                    continue
+                if visibility is not None and row[1] != visibility:
+                    continue
+                visible = True
+                break
+            return visible
+
+        hits: dict[str, dict[str, Any]] = {}
+        path_counts: dict[str, int] = {}
+        rrf_k = float(spec.get("rrf_k", 60))
+
+        def add(memory_id: str, path: str, score: float) -> None:
+            memory = self.get_memory(memory_id)
+            if memory is None or not matches(memory):
+                return
+            path_counts[path] = path_counts.get(path, 0) + 1
+            rank = path_counts[path]
+            entry = hits.setdefault(
+                memory_id,
+                {
+                    "memory_id": memory_id, "score": 0.0, "paths": [],
+                    "path_ranks": {},
+                    "content": memory["revisions"][-1]["content"],
+                    "kind": memory.get("kind"),
+                    "event_time": (memory.get("temporal") or {}).get("event_time"),
+                    "confidence": memory.get("confidence"),
+                    "verification_status": memory.get("verification_status"),
+                },
+            )
+            if path not in entry["paths"]:
+                entry["paths"].append(path)
+            if path not in entry["path_ranks"]:
+                entry["path_ranks"][path] = rank
+            entry["score"] += 1.0 / (rrf_k + rank)
+
+        if query_text:
+            direct = self.get_memory(query_text)
+            if direct is not None:
+                add(query_text, "direct", 1.0)
+            for item in self.keyword_search(query_text, limit=max(limit * 3, 10)):
+                add(str(item["memory_id"]), "lexical", float(item["score"]))
+            semantic_min = float(spec.get("semantic_min_score", 0.05))
+            for item in self.semantic_search(query_text, limit=max(limit * 3, 10)):
+                if float(item["score"]) >= semantic_min:
+                    add(str(item["memory_id"]), "semantic", float(item["score"]))
+
+        if time_start is not None or time_end is not None:
+            clauses = ["m.owner_id=?", "m.status=?"]
+            params: list[Any] = [self.owner_id, status]
+            if time_start is not None:
+                clauses.append("t.event_time >= ?")
+                params.append(time_start.isoformat().replace("+00:00", "Z"))
+            if time_end is not None:
+                clauses.append("t.event_time <= ?")
+                params.append(time_end.isoformat().replace("+00:00", "Z"))
+            rows = self._store.read(
+                "SELECT t.memory_id FROM memory_temporal t "
+                "JOIN canonical_memories m ON m.memory_id=t.memory_id "
+                "WHERE " + " AND ".join(clauses) + " ORDER BY t.event_time DESC LIMIT ?",
+                (*params, max(limit * 3, 10)),
+            )
+            for (memory_id,) in rows:
+                add(str(memory_id), "temporal", 0.5)
+
+        return sorted(
+            hits.values(), key=lambda item: (-item["score"], item["content"], item["memory_id"])
+        )[: max(1, int(limit))]
+
+    def recall(
+        self, query: str, *, limit: int = 8, budget_tokens: int = 800,
+        filters: Mapping[str, Any] | None = None,
+    ) -> RecallResult:
+        """Fuse candidates and return a bounded, source-labelled envelope."""
+        self._ensure_open()
+        started = time.perf_counter()
+        candidates = self.retrieve_candidates(
+            query, limit=max(limit * 4, 20), filters=filters,
         )
-        self._diagnostics.emit(diagnostic)
+        matched = len(candidates)
+        if not candidates:
+            diagnostic = Diagnostic(
+                "recall.empty", "no candidate matched the query in the enabled paths",
+                Severity.INFO, {"query_length": len(query or ""), "filters": dict(filters or {})},
+            )
+            self._diagnostics.emit(diagnostic)
+            return RecallResult(
+                operation="recall", status=Status.EMPTY, diagnostics=(diagnostic,),
+                budget_tokens=budget_tokens,
+            )
+
+        max_chars = max(20, int(budget_tokens) * 4)
+        selected: list[dict[str, Any]] = []
+        excluded: list[dict[str, Any]] = []
+        chars = 0
+        minimum_budget: int | None = None
+        for item in candidates:
+            line = f"[{', '.join(item['paths'])}] {item['content']}"
+            if len(selected) >= max(1, int(limit)) or (selected and chars + len(line) + 1 > max_chars):
+                excluded.append(item)
+                continue
+            if not selected and len(line) > max_chars:
+                minimum_budget = (len(line) + 3) // 4
+                excluded.append(item)
+                continue
+            selected.append(item)
+            chars += len(line) + 1
+
+        diagnostics: list[Diagnostic] = []
+        if minimum_budget is not None and not selected:
+            diagnostics.append(Diagnostic(
+                "recall.budget_too_small",
+                "the smallest result does not fit the token budget",
+                Severity.WARNING,
+                {"minimum_budget": minimum_budget, "budget_tokens": budget_tokens},
+            ))
+        degraded: list[str] = []
+        if self._embedder is None and str(query or "").strip():
+            degraded.append("semantic")
+        status = (
+            Status.DEGRADED
+            if (minimum_budget is not None and not selected) or degraded
+            else Status.OK
+        )
+        selected_paths = sorted({path for item in selected for path in item["paths"]})
+        excluded_refs = tuple(
+            {"memory_id": item["memory_id"], "title": item["content"][:80]}
+            for item in excluded[:10]
+        )
+        elapsed = (time.perf_counter() - started) * 1000.0
         return RecallResult(
-            operation="recall",
-            status=Status.UNSUPPORTED,
-            diagnostics=(diagnostic,),
-            budget_tokens=budget_tokens,
+            operation="recall", status=status,
+            diagnostics=tuple(diagnostics),
+            context="\n".join(
+                f"[{', '.join(item['paths'])}] {item['content']}" for item in selected
+            ),
+            memory_ids=tuple(item["memory_id"] for item in selected),
+            elapsed_ms=round(elapsed, 3), budget_tokens=budget_tokens,
+            matched_count=matched, excluded_by_budget=len(excluded),
+            excluded_refs=excluded_refs, minimum_budget=minimum_budget,
+            truncated=bool(excluded), tokens_estimated=(chars + 3) // 4 if chars else 0,
+            recall_path=tuple(selected_paths), degraded_layers=tuple(degraded),
         )
 
     def record_outcome(
@@ -1521,6 +1740,15 @@ def _utc_iso() -> str:
 
 def _parse_iso(value: str) -> datetime:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _optional_time(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    parsed = value if isinstance(value, datetime) else _parse_iso(str(value))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _calls(extractor: object) -> int:

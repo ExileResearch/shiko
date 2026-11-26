@@ -31,7 +31,7 @@ from .envelope import SourceEnvelope
 from .errors import StorageError
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -667,9 +667,18 @@ def _migration_8(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migration_9(conn: sqlite3.Connection) -> None:
+    """Ground extracted claims in absolute time without inventing a timestamp."""
+    for statement in (
+        "ALTER TABLE extraction_candidates ADD COLUMN event_time TEXT",
+        "ALTER TABLE extraction_candidates ADD COLUMN time_basis TEXT",
+    ):
+        conn.execute(statement)
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
-    _migration_7, _migration_8,
+    _migration_7, _migration_8, _migration_9,
 )
 
 

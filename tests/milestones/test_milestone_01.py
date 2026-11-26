@@ -230,10 +230,10 @@ def test_installable_package(built_distributions, tmp_path, monkeypatch):
         assert result["schema"] == result["supported_schema"] == SUPPORTED_SCHEMA, label
         assert result["manifest"] is True, label
         assert result["capture_status"] == "ok" and result["capture_stored"] is True, label
-        # An unavailable path is not an empty answer.
-        assert result["recall_status"] == "unsupported", label
-        assert result["recall_empty"] is False, label
-        assert result["recall_code"] == "recall.not_implemented", label
+        # Recall is implemented from 4.1; the smoke turn has no extracted memory.
+        assert result["recall_status"] == "empty", label
+        assert result["recall_empty"] is True, label
+        assert result["recall_code"] == "recall.empty", label
         assert result["outcome_status"] == "unsupported", label
         assert result["maintenance_status"] == "unsupported", label
         assert result["closed"] is True, label

@@ -195,6 +195,14 @@ class RecallResult(Result):
     memory_ids: tuple[str, ...] = ()
     elapsed_ms: float = 0.0
     budget_tokens: int | None = None
+    matched_count: int = 0
+    excluded_by_budget: int = 0
+    excluded_refs: tuple[dict[str, Any], ...] = ()
+    minimum_budget: int | None = None
+    truncated: bool = False
+    tokens_estimated: int = 0
+    recall_path: tuple[str, ...] = ()
+    degraded_layers: tuple[str, ...] = ()
 
     @classmethod
     def unavailable(cls, *, reason: str, code: str = "recall.unavailable") -> "RecallResult":
@@ -211,6 +219,14 @@ class RecallResult(Result):
             "memory_ids": list(self.memory_ids),
             "elapsed_ms": self.elapsed_ms,
             "budget_tokens": self.budget_tokens,
+            "matched_count": self.matched_count,
+            "excluded_by_budget": self.excluded_by_budget,
+            "excluded_refs": [dict(item) for item in self.excluded_refs],
+            "minimum_budget": self.minimum_budget,
+            "truncated": self.truncated,
+            "tokens_estimated": self.tokens_estimated,
+            "recall_path": list(self.recall_path),
+            "degraded_layers": list(self.degraded_layers),
         }
 
 
