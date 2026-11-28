@@ -76,6 +76,17 @@ from .ingestion import ExtractionStage
 from .knowledge import KnowledgeBase
 from .owner import OwnerManifest, ensure_manifest, slugify_owner
 from .pipeline import IngestionPipeline
+from .policy import (
+    MEMORY_TYPES,
+    TransitionDecision,
+    classify_provenance,
+    decide_correction,
+    decide_corroboration,
+    decide_disagreement,
+    decide_state_change,
+    content_fingerprint,
+    similarity,
+)
 from .queue import complete_by_kind, failed_jobs, is_pending, pending_count
 from .dynamics import bounded_reinforcement, hebbian_delta
 from .records import (
@@ -520,13 +531,16 @@ class Engine:
         self, memory_id: str, content: str, *, policy_version: str = DEFAULT_POLICY,
         source_event_id: str | None = None, event_time: datetime | None = None,
         valid_from: datetime | None = None, valid_to: datetime | None = None,
+        at: datetime | None = None, supersedes_revision: int | None = None,
+        superseded_by: str | None = None,
     ) -> dict[str, Any]:
         """Append a revision; earlier revisions and their sources stay readable."""
         self._ensure_open()
         revision = revise_memory(
             self._store, memory_id, content, policy_version=policy_version,
             source_event_id=source_event_id, event_time=event_time,
-            valid_from=valid_from, valid_to=valid_to,
+            valid_from=valid_from, valid_to=valid_to, at=at,
+            supersedes_revision=supersedes_revision, superseded_by=superseded_by,
         )
         memory = get_memory(self._store, memory_id) or {}
         memory["appended_revision"] = revision
@@ -540,6 +554,286 @@ class Engine:
     def memories(self, *, limit: int = 100) -> list[dict[str, Any]]:
         self._ensure_open()
         return list_memories(self._store, limit=limit)
+
+    def memory_evidence_roots(self, memory_id: str) -> list[str]:
+        self._ensure_open()
+        memory = self.get_memory(memory_id)
+        if memory is None:
+            return []
+        return sorted({str(item["independence_root"]) for item in memory.get("evidence", []) if item.get("independence_root")})
+
+    def memory_independence_count(self, memory_id: str) -> int:
+        """Number of distinct evidence roots; a retelling does not add one."""
+        return len(self.memory_evidence_roots(memory_id))
+
+    def attach_evidence(
+        self, memory_id: str, event_id: str, *, role: str = "supports",
+        independence_root: str | None = None,
+    ) -> dict[str, Any]:
+        """Append a source link without inventing a new independent root."""
+        self._ensure_open()
+        if self.get_memory(memory_id) is None:
+            raise RecordError("evidence references an unknown memory", detail={"memory_id": memory_id})
+        event = self.get_event(event_id)
+        if event is None:
+            raise RecordError("evidence references an unknown event", detail={"event_id": event_id})
+        if role not in {"supports", "contradicts", "derives", "describes"}:
+            raise RecordError("unknown evidence role", detail={"role": role})
+        root = independence_root
+        if not root:
+            try:
+                metadata = json.loads(event.get("metadata_json") or "{}")
+            except (TypeError, ValueError):
+                metadata = {}
+            root = str(metadata.get("independence_root") or event_id)
+        with self._store.transaction() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO evidence_links "
+                "(link_id, memory_id, event_id, role, span_start, span_end, independence_root, created_at) "
+                "VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)",
+                (new_id("evl"), memory_id, event_id, role, root, _utc_iso()),
+            )
+        return self.get_memory(memory_id) or {}
+
+    def set_provenance_class(self, event_id: str, provenance_class: str) -> dict[str, Any]:
+        self._ensure_open()
+        value = str(provenance_class or "").strip().lower()
+        if value not in {
+            "observed", "stated", "inferred", "imported", "corrected", "unknown",
+        }:
+            raise RecordError("unknown provenance class", detail={"provenance_class": provenance_class})
+        with self._store.transaction() as conn:
+            updated = conn.execute(
+                "UPDATE source_events SET provenance_class=? WHERE event_id=?",
+                (value, event_id),
+            ).rowcount
+        if not updated:
+            raise RecordError("provenance references an unknown event", detail={"event_id": event_id})
+        return self.get_event(event_id) or {}
+
+    def set_memory_type(
+        self, memory_id: str, memory_type: str, *, confidence: float | None = None,
+        method: str = "policy", model_id: str | None = None,
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        value = str(memory_type or "").strip().lower()
+        if value not in MEMORY_TYPES:
+            raise RecordError("unknown memory type", detail={"memory_type": memory_type})
+        if self.get_memory(memory_id) is None:
+            raise RecordError("memory type references an unknown memory", detail={"memory_id": memory_id})
+        with self._store.transaction() as conn:
+            conn.execute(
+                "DELETE FROM classifications WHERE memory_id=? AND axis='memory_type'",
+                (memory_id,),
+            )
+            conn.execute(
+                "INSERT INTO classifications "
+                "(classification_id, memory_id, axis, value, confidence, method, model_id, created_at) "
+                "VALUES (?, ?, 'memory_type', ?, ?, ?, ?, ?)",
+                (new_id("cls"), memory_id, value, confidence, method, model_id, _utc_iso()),
+            )
+        return {"memory_id": memory_id, "memory_type": value, "confidence": confidence}
+
+    def correct_memory(
+        self, memory_id: str, content: str, *, event_id: str | None = None,
+        actor: Actor | None = None, session_id: str = "", at: datetime | None = None,
+        policy_version: str = "m5.correction.1", memory_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a direct correction, even with no independent second source."""
+        self._ensure_open()
+        current = self.get_memory(memory_id)
+        if current is None:
+            raise RecordError("correction references an unknown memory", detail={"memory_id": memory_id})
+        source_id = str(event_id or "")
+        if not source_id:
+            captured = self.capture_text(
+                content, actor=actor or Actor(self.owner_id, ActorKind.OWNER),
+                session_id=session_id or "correction", source_kind="user.correction",
+                metadata={"provenance_class": "corrected"},
+            )
+            if not captured.ok:
+                raise RecordError("correction source event was not captured", detail={"memory_id": memory_id})
+            source_id = captured.event_id
+        event = self.get_event(source_id)
+        if event is None:
+            raise RecordError("correction references an unknown event", detail={"event_id": source_id})
+        roots = self.memory_independence_count(memory_id)
+        decision = decide_correction(
+            provenance_class=str(event.get("provenance_class") or "unknown"),
+            actor_kind=str(event.get("actor_kind") or ""),
+            independent_roots=roots,
+        )
+        if decision.action != "revise":
+            raise RecordError(
+                "correction needs direct testimony or independent corroboration",
+                detail={"memory_id": memory_id, "decision": decision.to_dict()},
+            )
+        moment = at or datetime.now(timezone.utc)
+        self.revise_memory(
+            memory_id, content, policy_version=policy_version,
+            source_event_id=source_id, event_time=moment, valid_from=moment, at=moment,
+            supersedes_revision=int(current["current_revision"]), superseded_by=memory_id,
+        )
+        if memory_type:
+            self.set_memory_type(memory_id, memory_type)
+        updated = self.get_memory(memory_id) or {}
+        updated["policy_decision"] = decision.to_dict()
+        self.revision_impact(memory_id, reason="correction")
+        return updated
+
+    def supersede_memory(
+        self, memory_id: str, by_memory_id: str, *, at: datetime | None = None,
+        policy_version: str = "m5.supersede.1", reason: str = "",
+    ) -> dict[str, Any]:
+        """Make a dated replacement explicit while retaining the old record by ID."""
+        self._ensure_open()
+        old = self.get_memory(memory_id)
+        new = self.get_memory(by_memory_id)
+        if old is None or new is None:
+            raise RecordError("supersession references an unknown memory", detail={
+                "memory_id": memory_id, "by_memory_id": by_memory_id,
+            })
+        if memory_id == by_memory_id:
+            raise RecordError("a memory cannot supersede itself", detail={"memory_id": memory_id})
+        decision = decide_state_change(
+            incoming_at=str(new.get("learned_at") or ""), current_at=str(old.get("learned_at") or ""),
+            explicit=True,
+        )
+        if decision.action != "supersede":
+            raise RecordError("policy did not accept the state change", detail={"decision": decision.to_dict()})
+        moment = _utc_iso_at(at or datetime.now(timezone.utc))
+        with self._store.transaction() as conn:
+            old_revision = int(old["current_revision"])
+            conn.execute(
+                "UPDATE canonical_memories SET status='superseded' WHERE memory_id=?",
+                (memory_id,),
+            )
+            conn.execute(
+                "UPDATE memory_revisions SET status='superseded', superseded_by=?, "
+                "valid_to=COALESCE(valid_to, ?) WHERE memory_id=? AND revision=?",
+                (by_memory_id, moment, memory_id, old_revision),
+            )
+            conn.execute(
+                "UPDATE memory_temporal SET valid_to=COALESCE(valid_to, ?), updated_at=? WHERE memory_id=?",
+                (moment, moment, memory_id),
+            )
+        self.record_memory_event(
+            memory_id, "superseded", at=at, policy_version=policy_version,
+            detail={"by_memory_id": by_memory_id, "reason": reason, **decision.to_dict()},
+        )
+        self.record_memory_event(
+            by_memory_id, "promoted", at=at, policy_version=policy_version,
+            detail={"supersedes_memory_id": memory_id, "reason": reason},
+        )
+        self.revision_impact(memory_id, reason="supersede")
+        return {"old": self.get_memory(memory_id), "new": self.get_memory(by_memory_id),
+                "policy_decision": decision.to_dict()}
+
+    def mark_conflict(
+        self, memory_id: str, other_memory_id: str, *, at: datetime | None = None,
+        policy_version: str = "m5.conflict.1", reason: str = "",
+    ) -> dict[str, Any]:
+        """Keep both alternatives active but make the disagreement visible."""
+        self._ensure_open()
+        if self.get_memory(memory_id) is None or self.get_memory(other_memory_id) is None:
+            raise RecordError("conflict references an unknown memory", detail={
+                "memory_id": memory_id, "other_memory_id": other_memory_id,
+            })
+        decision = decide_disagreement(independent_roots=2)
+        with self._store.transaction() as conn:
+            for current in (memory_id, other_memory_id):
+                conn.execute("UPDATE canonical_memories SET verification_status='disputed' WHERE memory_id=?", (current,))
+                conn.execute(
+                    "INSERT INTO classifications "
+                    "(classification_id, memory_id, axis, value, confidence, method, model_id, created_at) "
+                    "VALUES (?, ?, 'conflict', ?, NULL, 'policy', NULL, ?)",
+                    (new_id("cls"), current, other_memory_id if current == memory_id else memory_id, _utc_iso()),
+                )
+        for current in (memory_id, other_memory_id):
+            self.record_memory_event(
+                current, "disputed", at=at, policy_version=policy_version,
+                detail={"with": other_memory_id if current == memory_id else memory_id,
+                        "reason": reason, **decision.to_dict()},
+            )
+        return {"memory_id": memory_id, "other_memory_id": other_memory_id, "policy_decision": decision.to_dict()}
+
+    def conflict_candidates(self, memory_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Advisory near-duplicate/conflict candidates; never an automatic merge."""
+        self._ensure_open()
+        memory = self.get_memory(memory_id)
+        if memory is None:
+            return []
+        content = str((memory.get("revisions") or [{}])[-1].get("content") or "")
+        fingerprint = content_fingerprint(content)
+        found: list[dict[str, Any]] = []
+        for other in self.memories(limit=max(limit * 5, 50)):
+            if other["memory_id"] == memory_id:
+                continue
+            other_content = str((other.get("revisions") or [{}])[-1].get("content") or "")
+            signals = similarity(content, other_content)
+            other_fp = content_fingerprint(other_content)
+            if other_fp == fingerprint:
+                kind = "exact_retelling"
+            elif signals["containment"] >= 0.60 or signals["jaccard"] >= 0.40:
+                kind = "conflict_candidate"
+            else:
+                continue
+            found.append({
+                "memory_id": other["memory_id"], "kind": kind,
+                "fingerprint": other_fp, "similarity": signals,
+                "content": other_content, "status": other.get("status"),
+            })
+        found.sort(key=lambda item: (-item["similarity"]["containment"], item["memory_id"]))
+        return found[: max(1, int(limit))]
+
+    def revision_at(self, memory_id: str, at: datetime) -> dict[str, Any] | None:
+        """Return the revision whose validity interval contains ``at``."""
+        self._ensure_open()
+        moment = _utc_iso_at(at)
+        memory = self.get_memory(memory_id)
+        if memory is None:
+            return None
+        for revision in reversed(memory.get("revisions", [])):
+            start = revision.get("valid_from") or revision.get("event_time") or revision.get("learned_at")
+            end = revision.get("valid_to")
+            if start and str(start) <= moment and (not end or str(end) > moment):
+                return revision
+        return None
+
+    def revision_known_at(self, memory_id: str, at: datetime) -> dict[str, Any] | None:
+        """Return what the engine believed at a wall-clock moment, by learned time."""
+        self._ensure_open()
+        moment = _utc_iso_at(at)
+        memory = self.get_memory(memory_id)
+        if memory is None:
+            return None
+        known = [
+            revision for revision in memory.get("revisions", [])
+            if revision.get("learned_at") and str(revision["learned_at"]) <= moment
+        ]
+        return known[-1] if known else None
+
+    def revision_impact(self, memory_id: str, *, reason: str = "") -> dict[str, Any]:
+        """Mark affected profiles and report downstream derived records."""
+        self._ensure_open()
+        profiles = [row[0] for row in self._store.read(
+            "SELECT DISTINCT profile_id FROM profile_memberships WHERE memory_id=?", (memory_id,)
+        )]
+        derived = [row[0] for row in self._store.read(
+            "SELECT DISTINCT memory_id FROM memory_derivations WHERE parent_memory_id=?", (memory_id,)
+        )]
+        if profiles:
+            with self._store.transaction() as conn:
+                conn.executemany(
+                    "UPDATE profiles SET updated_at=? WHERE profile_id=?",
+                    [(_utc_iso(), profile_id) for profile_id in profiles],
+                )
+        result = {"memory_id": memory_id, "profiles": profiles, "derived_memory_ids": derived, "reason": reason}
+        self._diagnostics.emit(Diagnostic(
+            "memory.revision_impact", "downstream records flagged after a revision",
+            Severity.INFO, result,
+        ))
+        return result
 
     # -- extraction ---------------------------------------------------------
 

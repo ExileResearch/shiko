@@ -29,16 +29,17 @@ from typing import Any, Callable, Iterator
 
 from .envelope import SourceEnvelope
 from .errors import StorageError
+from .policy import classify_provenance
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
 EVENT_FIELDS = (
     "event_id", "capture_seq", "owner_id", "actor_id", "actor_kind", "actor_name",
     "session_id", "delegation_parent", "observed_at", "received_at", "visibility",
-    "source_kind", "source_id", "subjects_json", "content", "content_type",
+    "source_kind", "source_id", "provenance_class", "subjects_json", "content", "content_type",
     "metadata_json", "content_sha256", "captured_at",
 )
 _EVENT_COLUMNS = ", ".join(EVENT_FIELDS)
@@ -730,9 +731,36 @@ def _migration_11(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migration_12(conn: sqlite3.Connection) -> None:
+    """Provenance classes and explicit supersession lineage."""
+    conn.execute(
+        "ALTER TABLE source_events ADD COLUMN provenance_class TEXT NOT NULL DEFAULT 'unknown'"
+    )
+    # Backfill only unambiguous source families. Never guess "observed".
+    conn.execute(
+        """
+        UPDATE source_events SET provenance_class = CASE
+            WHEN source_kind LIKE '%correction%' THEN 'corrected'
+            WHEN source_kind IN ('user.message', 'hermes.turn.user', 'user.statement', 'direct.user') THEN 'stated'
+            WHEN source_kind LIKE 'user.%' OR source_kind LIKE 'hermes.turn.user%' THEN 'stated'
+            WHEN source_kind LIKE 'import%' OR source_kind LIKE 'external.import%' THEN 'imported'
+            WHEN source_kind LIKE '%inferred%' OR source_kind LIKE '%derived%' OR source_kind LIKE '%reflection%' THEN 'inferred'
+            ELSE 'unknown'
+        END
+        WHERE provenance_class = 'unknown'
+        """
+    )
+    conn.execute("ALTER TABLE memory_revisions ADD COLUMN superseded_by TEXT")
+    conn.execute("ALTER TABLE memory_revisions ADD COLUMN supersedes_revision INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS memory_revisions_superseded "
+        "ON memory_revisions (memory_id, superseded_by)"
+    )
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
-    _migration_7, _migration_8, _migration_9, _migration_10, _migration_11,
+    _migration_7, _migration_8, _migration_9, _migration_10, _migration_11, _migration_12,
 )
 
 
@@ -892,15 +920,16 @@ class Store:
             INSERT INTO source_events (
                 event_id, capture_seq, owner_id, actor_id, actor_kind, actor_name, session_id,
                 delegation_parent, observed_at, received_at, visibility,
-                source_kind, source_id, source_json, content, content_type,
+                source_kind, source_id, provenance_class, source_json, content, content_type,
                 subjects_json, metadata_json, content_sha256, captured_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 envelope.event_id, capture_seq, self.owner_id, envelope.actor.id,
                 envelope.actor.kind.value, envelope.actor.display_name, envelope.session_id,
                 envelope.delegation_parent, _iso(envelope.observed_at), _iso(envelope.received_at),
                 envelope.visibility.value, envelope.source.kind, envelope.source.id,
+                classify_provenance(envelope.source.kind, envelope.metadata),
                 _json(envelope.source.to_dict()), envelope.content, envelope.content_type,
                 _json([s.to_dict() for s in envelope.subjects]), _json(dict(envelope.metadata)),
                 envelope.content_sha256(), _now(),

@@ -169,6 +169,112 @@ def test_lazy_dynamics_and_association_learning(tmp_path):
     engine.close()
 
 
+def _recalled_section(context: str) -> str:
+    if "<shiko-recalled>" not in context:
+        return ""
+    return context.split("<shiko-recalled>", 1)[1].split("</shiko-recalled>", 1)[0]
+
+
+def test_correction_contradiction_and_promotion(tmp_path):
+    """Phase 5.2 — direct corrections, dated supersession and surviving disagreement."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 2, 1, 12, 0, tzinfo=timezone.utc)
+    later = at + timedelta(days=2)
+
+    _event(engine, "The camera weighs 82 g.", event_id="m52-1", at=at)
+    original = _memory(
+        engine, "The camera weighs 82 g.", "m52-1", at=at, confidence=0.9,
+    )
+    engine.set_memory_type(original["memory_id"], "fact")
+    assert engine.get_event("m52-1")["provenance_class"] == "stated"
+    assert engine.get_memory(original["memory_id"])["classifications"][0]["value"] == "fact"
+
+    # A retelling with the same independence root is not a second observation.
+    retelling = build_envelope(
+        "The camera weighs 82 g.", event_id="m52-retell",
+        actor=Actor("alpha", ActorKind.OWNER), session_id="m5",
+        source_kind="user.message", observed_at=at,
+        metadata={"independence_root": "m52-1"},
+    )
+    assert engine.capture(retelling).ok
+    engine.attach_evidence(original["memory_id"], "m52-retell")
+    assert engine.memory_independence_count(original["memory_id"]) == 1
+
+    # Direct testimony changes current recall without a second source.
+    corrected = engine.correct_memory(
+        original["memory_id"], "The camera weighs 95 g.",
+        actor=Actor("robin", ActorKind.USER), session_id="m5", at=later,
+        memory_type="fact",
+    )
+    assert corrected["current_revision"] == 2
+    assert corrected["revisions"][0]["content"] == "The camera weighs 82 g."
+    assert corrected["revisions"][0]["status"] == "superseded"
+    assert corrected["revisions"][0]["valid_to"] == "2026-02-03T12:00:00Z"
+    assert corrected["revisions"][1]["status"] == "active"
+    assert corrected["revisions"][1]["supersedes_revision"] == 1
+    assert engine.memory_independence_count(original["memory_id"]) == 1
+    assert engine.revision_at(original["memory_id"], at)["content"] == "The camera weighs 82 g."
+    assert engine.revision_at(original["memory_id"], later)["content"] == "The camera weighs 95 g."
+    known = engine.revision_known_at(
+        original["memory_id"], datetime.now(timezone.utc) + timedelta(days=1),
+    )
+    assert known is not None and known["content"] == "The camera weighs 95 g."
+
+    recalled = _recalled_section(engine.recall(
+        "camera weighs", session_id="m5", budget_tokens=800,
+    ).context)
+    assert "The camera weighs 95 g." in recalled
+    assert "The camera weighs 82 g." not in recalled
+    assert "The camera weighs 82 g." in engine.get_memory(original["memory_id"])["revisions"][0]["content"]
+
+    # Conflicting observers remain active and are marked as disputed, not merged.
+    _event(engine, "The camera weighs 95 g.", event_id="m52-alt-1", at=at)
+    _event(engine, "The camera weighs 96 g.", event_id="m52-alt-2", at=at)
+    alt1 = _memory(engine, "The camera weighs 95 g.", "m52-alt-1", at=at)
+    alt2 = _memory(engine, "The camera weighs 96 g.", "m52-alt-2", at=at)
+    engine.mark_conflict(alt1["memory_id"], alt2["memory_id"], at=later, reason="two observers")
+    assert engine.get_memory(alt1["memory_id"])["status"] == "active"
+    assert engine.get_memory(alt2["memory_id"])["status"] == "active"
+    assert engine.get_memory(alt1["memory_id"])["verification_status"] == "disputed"
+    candidates = engine.conflict_candidates(alt1["memory_id"])
+    assert any(item["memory_id"] == alt2["memory_id"] for item in candidates)
+
+    # A near duplicate is advisory only; it is not silently merged.
+    _event(engine, "The camera weighs approximately 96 grams.", event_id="m52-near", at=at)
+    near = _memory(engine, "The camera weighs approximately 96 grams.", "m52-near", at=at)
+    near_candidates = engine.conflict_candidates(alt2["memory_id"])
+    assert any(item["memory_id"] == near["memory_id"] for item in near_candidates)
+    assert engine.get_memory(alt2["memory_id"])["status"] == "active"
+    assert engine.get_memory(near["memory_id"])["status"] == "active"
+
+    # A dated hardware swap supersedes the old record but keeps it addressable.
+    _event(engine, "The camera is the M2000.", event_id="m52-old", at=at)
+    _event(engine, "The camera is the M3000.", event_id="m52-new", at=later)
+    old = _memory(engine, "The camera is the M2000.", "m52-old", at=at)
+    new = _memory(engine, "The camera is the M3000.", "m52-new", at=later)
+    swapped = engine.supersede_memory(old["memory_id"], new["memory_id"], at=later)
+    assert swapped["old"]["status"] == "superseded"
+    assert swapped["new"]["status"] == "active"
+    assert engine.get_memory(old["memory_id"])["status"] == "superseded"
+    assert engine.get_memory(old["memory_id"])["revisions"][0]["superseded_by"] == new["memory_id"]
+    assert engine.retrieve_candidates("M2000") == []
+    assert engine.get_memory(old["memory_id"])["revisions"][-1]["content"] == "The camera is the M2000."
+
+    # Provenance is explicit and can be corrected without changing the event text.
+    inferred_event = build_envelope(
+        "The service log implies a loose mount.", event_id="m52-inferred",
+        actor=Actor("tool", ActorKind.TOOL), session_id="m5",
+        source_kind="tool.read", observed_at=at,
+        metadata={"provenance_class": "inferred"},
+    )
+    assert engine.capture(inferred_event).ok
+    assert engine.get_event("m52-inferred")["provenance_class"] == "inferred"
+    tagged = engine.set_provenance_class("m52-inferred", "observed")
+    assert tagged["provenance_class"] == "observed"
+
+    engine.close()
+
+
 def pytest_approx(value: float):
     """Small local tolerance helper so the reference calculation is explicit."""
     import pytest

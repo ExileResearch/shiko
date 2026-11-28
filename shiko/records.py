@@ -285,11 +285,15 @@ def revise_memory(
     event_time: datetime | None = None,
     valid_from: datetime | None = None,
     valid_to: datetime | None = None,
+    at: datetime | None = None,
+    supersedes_revision: int | None = None,
+    superseded_by: str | None = None,
+    mark_previous_superseded: bool = True,
 ) -> int:
     """Add a revision; the previous one stays readable and attributed."""
     if not str(content or "").strip():
         raise RecordError("revision content is required")
-    now = _iso(datetime.now(timezone.utc))
+    now = _iso(at or datetime.now(timezone.utc))
     with store.transaction() as conn:
         row = conn.execute(
             "SELECT current_revision, status FROM canonical_memories WHERE memory_id=?", (memory_id,)
@@ -297,24 +301,34 @@ def revise_memory(
         if row is None:
             raise RecordError("memory not found", detail={"memory_id": memory_id})
         revision = int(row[0]) + 1
+        previous_revision = int(row[0])
         event_time_s = _iso(event_time) if event_time else None
         if event_time_s is None:
             event_time_s = conn.execute(
                 "SELECT event_time FROM memory_temporal WHERE memory_id=?", (memory_id,)
             ).fetchone()[0]
+        valid_to_s = _iso(valid_to) if valid_to else None
         conn.execute(
             """
             INSERT INTO memory_revisions
                 (memory_id, revision, content, status, event_time, valid_from, valid_to,
-                 learned_at, policy_version, source_event_id, created_at)
-            VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
+                 learned_at, policy_version, source_event_id, created_at, superseded_by,
+                 supersedes_revision)
+            VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 memory_id, revision, content, event_time_s,
-                _iso(valid_from) if valid_from else None, _iso(valid_to) if valid_to else None,
-                now, policy_version, source_event_id, now,
+                _iso(valid_from) if valid_from else now, valid_to_s,
+                now, policy_version, source_event_id, now, superseded_by,
+                supersedes_revision if supersedes_revision is not None else previous_revision,
             ),
         )
+        if mark_previous_superseded:
+            conn.execute(
+                "UPDATE memory_revisions SET status='superseded', superseded_by=?, "
+                "valid_to=COALESCE(valid_to, ?) WHERE memory_id=? AND revision=?",
+                (memory_id, now, memory_id, previous_revision),
+            )
         conn.execute(
             "UPDATE canonical_memories SET current_revision=?, status='active' WHERE memory_id=?",
             (revision, memory_id),
@@ -325,7 +339,8 @@ def revise_memory(
         )
         _insert_event(
             conn, memory_id, "revised", at=now, policy_version=policy_version,
-            detail={"revision": revision, "source_event_id": source_event_id},
+            detail={"revision": revision, "source_event_id": source_event_id,
+                    "supersedes_revision": previous_revision, "superseded_by": superseded_by},
         )
         updated = conn.execute(
             "UPDATE memory_fts SET content=? WHERE memory_id=?", (content, memory_id)
@@ -355,11 +370,12 @@ def get_memory(store: Store, memory_id: str) -> dict[str, Any] | None:
             "revision": int(r[0]), "content": r[1], "status": r[2], "event_time": r[3],
             "valid_from": r[4], "valid_to": r[5], "learned_at": r[6],
             "policy_version": r[7], "source_event_id": r[8], "created_at": r[9],
+            "superseded_by": r[10], "supersedes_revision": r[11],
         }
         for r in store.read(
             """
             SELECT revision, content, status, event_time, valid_from, valid_to, learned_at,
-                   policy_version, source_event_id, created_at
+                   policy_version, source_event_id, created_at, superseded_by, supersedes_revision
             FROM memory_revisions WHERE memory_id=? ORDER BY revision
             """,
             (memory_id,),
