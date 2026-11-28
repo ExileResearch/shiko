@@ -246,9 +246,16 @@ class RecallResult(Result):
 class OutcomeResult(Result):
     memory_id: str = ""
     recorded: bool = False
+    feedback: str = ""
+    counters: Mapping[str, Any] = field(default_factory=dict)
 
     def payload(self) -> dict[str, Any]:
-        return {"memory_id": self.memory_id, "recorded": self.recorded}
+        return {
+            "memory_id": self.memory_id,
+            "recorded": self.recorded,
+            "feedback": self.feedback,
+            "counters": dict(self.counters),
+        }
 
 
 @dataclass(frozen=True)

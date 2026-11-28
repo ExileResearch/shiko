@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from .errors import ShikoError
+from .dynamics import effective_activation as _effective_activation
 from .storage import Store, new_id
 
 
@@ -80,6 +81,20 @@ ASSOCIATION_FIELDS = {
     "provenance": "provenance_json",
     "validity_from": "validity_from",
     "validity_to": "validity_to",
+    "traversal_count": "traversal_count",
+    "retrieval_count": "retrieval_count",
+    "injection_count": "injection_count",
+    "utilization_count": "utilization_count",
+    "successful_use_count": "successful_use_count",
+    "failed_recall_count": "failed_recall_count",
+    "outcome_count": "outcome_count",
+    "unknown_feedback_count": "unknown_feedback_count",
+    "last_traversed": "last_traversed",
+    "last_reinforced": "last_reinforced",
+    "last_retrieved": "last_retrieved",
+    "last_injected": "last_injected",
+    "last_used": "last_used",
+    "last_feedback": "last_feedback",
 }
 ACCESS_FIELDS = {
     "utility": "utility",
@@ -91,6 +106,10 @@ ACCESS_FIELDS = {
     "retrieval_threshold": "retrieval_threshold",
     "interference": "interference",
     "expiry": "expiry",
+    "outcome_count": "outcome_count",
+    "unknown_feedback_count": "unknown_feedback_count",
+    "last_used": "last_used",
+    "last_feedback": "last_feedback",
 }
 
 
@@ -280,11 +299,35 @@ def get_association(store: Store, association_id: str) -> dict[str, Any] | None:
         "SELECT association_id, source_id, source_kind, target_id, target_kind, relation_type, "
         "directed, weight, confidence, activation, reinforcement, utility, decay_rate, "
         "plasticity, inhibition, context_json, provenance_json, validity_from, validity_to, "
-        "traversal_count, last_traversed, last_reinforced, created_at, updated_at "
+        "traversal_count, last_traversed, last_reinforced, retrieval_count, injection_count, "
+        "utilization_count, successful_use_count, failed_recall_count, outcome_count, "
+        "unknown_feedback_count, last_retrieved, last_injected, last_used, last_feedback, "
+        "created_at, updated_at "
         "FROM associations WHERE association_id=?",
         (association_id,),
     )
     return _association_row(row) if row else None
+
+
+def effective_association(
+    store: Store, association_id: str, *, at: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate an edge's decayed weight and activation without writing."""
+    record = get_association(store, association_id)
+    if record is None:
+        return None
+    moment = at or datetime.now(timezone.utc)
+    weight_last = _parse_time(record.get("last_reinforced") or record.get("created_at"))
+    activation_last = _parse_time(record.get("updated_at") or record.get("created_at"))
+    return {
+        **record,
+        "effective_weight": _effective_activation(
+            record.get("weight"), record.get("decay_rate"), weight_last, moment,
+        ),
+        "effective_activation": _effective_activation(
+            record.get("activation"), record.get("decay_rate"), activation_last, moment,
+        ),
+    }
 
 
 def associations_for(store: Store, memory_id: str, *, direction: str = "both") -> list[dict[str, Any]]:
@@ -298,7 +341,10 @@ def associations_for(store: Store, memory_id: str, *, direction: str = "both") -
         "SELECT association_id, source_id, source_kind, target_id, target_kind, relation_type, "
         "directed, weight, confidence, activation, reinforcement, utility, decay_rate, "
         "plasticity, inhibition, context_json, provenance_json, validity_from, validity_to, "
-        "traversal_count, last_traversed, last_reinforced, created_at, updated_at "
+        "traversal_count, last_traversed, last_reinforced, retrieval_count, injection_count, "
+        "utilization_count, successful_use_count, failed_recall_count, outcome_count, "
+        "unknown_feedback_count, last_retrieved, last_injected, last_used, last_feedback, "
+        "created_at, updated_at "
         f"FROM associations WHERE {where} ORDER BY created_at",
         params,
     )
@@ -313,10 +359,13 @@ def touch_association(
         conn.execute(
             "UPDATE associations SET "
             "traversal_count=traversal_count + ?, "
+            "retrieval_count=retrieval_count + ?, "
             "last_traversed=CASE WHEN ? THEN ? ELSE last_traversed END, "
+            "last_retrieved=CASE WHEN ? THEN ? ELSE last_retrieved END, "
             "last_reinforced=CASE WHEN ? THEN ? ELSE last_reinforced END, updated_at=? "
             "WHERE association_id=?",
-            (1 if traversed else 0, 1 if traversed else 0, now,
+            (1 if traversed else 0, 1 if traversed else 0,
+             1 if traversed else 0, now, 1 if traversed else 0, now,
              1 if reinforced else 0, now, now, association_id),
         )
     return get_association(store, association_id) or {}
@@ -414,11 +463,15 @@ def record_access(
     used: bool = False,
     successful: bool = False,
     failed: bool = False,
+    feedback: str | None = None,
     at: datetime | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
     _require_memory(store, memory_id)
     moment = _iso(at or datetime.now(timezone.utc))
+    used, successful, failed, feedback = _feedback_flags(
+        used=used, successful=successful, failed=failed, feedback=feedback,
+    )
     updates = {key: value for key, value in fields.items() if key in ACCESS_FIELDS}
     with store.transaction() as conn:
         conn.execute(
@@ -434,17 +487,24 @@ def record_access(
                 utilization_count = utilization_count + ?,
                 successful_use_count = successful_use_count + ?,
                 failed_recall_count = failed_recall_count + ?,
+                outcome_count = outcome_count + ?,
+                unknown_feedback_count = unknown_feedback_count + ?,
                 last_recalled = CASE WHEN ? THEN ? ELSE last_recalled END,
                 last_injected = CASE WHEN ? THEN ? ELSE last_injected END,
                 last_activated = CASE WHEN ? THEN ? ELSE last_activated END,
+                last_used = CASE WHEN ? THEN ? ELSE last_used END,
+                last_feedback = COALESCE(?, last_feedback),
                 updated_at = ?
             WHERE memory_id = ?
             """,
             (
                 1 if recalled else 0, 1 if injected else 0, 1 if used else 0,
                 1 if successful else 0, 1 if failed else 0,
+                1 if (successful or failed) else 0,
+                1 if feedback == "unknown" else 0,
                 1 if recalled else 0, moment, 1 if injected else 0, moment,
-                1 if (recalled or injected) else 0, moment, moment, memory_id,
+                1 if (recalled or injected) else 0, moment,
+                1 if used else 0, moment, feedback, moment, memory_id,
             ),
         )
         if updates:
@@ -457,13 +517,91 @@ def record_access(
     return get_access(store, memory_id) or {}
 
 
+def record_association_access(
+    store: Store,
+    association_id: str,
+    *,
+    retrieved: bool = False,
+    injected: bool = False,
+    used: bool = False,
+    successful: bool = False,
+    failed: bool = False,
+    feedback: str | None = None,
+    at: datetime | None = None,
+) -> dict[str, Any]:
+    """Record access to an edge without treating traversal as evidence."""
+    if store.read_one("SELECT 1 FROM associations WHERE association_id=?", (association_id,)) is None:
+        raise PropertyError("unknown association", detail={"association_id": association_id})
+    moment = _iso(at or datetime.now(timezone.utc))
+    used, successful, failed, feedback = _feedback_flags(
+        used=used, successful=successful, failed=failed, feedback=feedback,
+    )
+    with store.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE associations SET
+                retrieval_count = retrieval_count + ?,
+                injection_count = injection_count + ?,
+                utilization_count = utilization_count + ?,
+                successful_use_count = successful_use_count + ?,
+                failed_recall_count = failed_recall_count + ?,
+                outcome_count = outcome_count + ?,
+                unknown_feedback_count = unknown_feedback_count + ?,
+                last_retrieved = CASE WHEN ? THEN ? ELSE last_retrieved END,
+                last_injected = CASE WHEN ? THEN ? ELSE last_injected END,
+                last_used = CASE WHEN ? THEN ? ELSE last_used END,
+                last_feedback = COALESCE(?, last_feedback),
+                updated_at = ?
+            WHERE association_id = ?
+            """,
+            (
+                1 if retrieved else 0, 1 if injected else 0, 1 if used else 0,
+                1 if successful else 0, 1 if failed else 0,
+                1 if (successful or failed) else 0,
+                1 if feedback == "unknown" else 0,
+                1 if retrieved else 0, moment, 1 if injected else 0, moment,
+                1 if used else 0, moment, feedback, moment, association_id,
+            ),
+        )
+    return get_association(store, association_id) or {}
+
+
+def _feedback_flags(
+    *, used: bool, successful: bool, failed: bool, feedback: str | None,
+) -> tuple[bool, bool, bool, str | None]:
+    normalized = str(feedback or "").strip().lower() or None
+    if normalized in {"success", "successful"}:
+        used, successful, failed, normalized = True, True, False, "success"
+    elif normalized in {"failure", "failed"}:
+        used, successful, failed, normalized = True, False, True, "failure"
+    elif normalized in {"mixed", "both"}:
+        used, successful, failed, normalized = True, True, True, "mixed"
+    elif normalized in {"unknown", "not-known", "not_known"}:
+        normalized = "unknown"
+    elif normalized in {"used", "use"}:
+        used, normalized = True, "unknown"
+    elif normalized not in {None, "none", ""}:
+        raise PropertyError("unknown feedback signal", detail={"feedback": feedback})
+    if normalized is None:
+        if successful and failed:
+            normalized = "mixed"
+        elif successful:
+            normalized = "success"
+        elif failed:
+            normalized = "failure"
+        elif used:
+            normalized = "unknown"
+    return bool(used), bool(successful), bool(failed), normalized
+
+
 def get_access(store: Store, memory_id: str) -> dict[str, Any] | None:
     row = store.read_one(
         "SELECT memory_id, utility, recall_difficulty, familiarity, inhibition, plasticity, "
         "stability, retrieval_threshold, interference, retrieval_count, injection_count, "
         "utilization_count, successful_use_count, failed_recall_count, last_recalled, "
         "last_activated, last_reinforced, last_evaluated, last_consolidated, last_injected, "
-        "expiry FROM memory_access WHERE memory_id=?",
+        "expiry, outcome_count, unknown_feedback_count, last_used, last_feedback "
+        "FROM memory_access WHERE memory_id=?",
         (memory_id,),
     )
     if row is None:
@@ -474,6 +612,7 @@ def get_access(store: Store, memory_id: str) -> dict[str, Any] | None:
         "retrieval_count", "injection_count", "utilization_count", "successful_use_count",
         "failed_recall_count", "last_recalled", "last_activated", "last_reinforced",
         "last_evaluated", "last_consolidated", "last_injected", "expiry",
+        "outcome_count", "unknown_feedback_count", "last_used", "last_feedback",
     )
     return dict(zip(keys, row))
 
@@ -581,12 +720,26 @@ def _association_row(row: tuple) -> dict[str, Any]:
         "context": _load(row[15]), "provenance": _load(row[16]),
         "validity_from": row[17], "validity_to": row[18],
         "traversal_count": int(row[19]), "last_traversed": row[20],
-        "last_reinforced": row[21], "created_at": row[22], "updated_at": row[23],
+        "last_reinforced": row[21], "retrieval_count": int(row[22]),
+        "injection_count": int(row[23]), "utilization_count": int(row[24]),
+        "successful_use_count": int(row[25]), "failed_recall_count": int(row[26]),
+        "outcome_count": int(row[27]), "unknown_feedback_count": int(row[28]),
+        "last_retrieved": row[29], "last_injected": row[30], "last_used": row[31],
+        "last_feedback": row[32], "created_at": row[33], "updated_at": row[34],
     }
 
 
 def _now() -> str:
     return _iso(datetime.now(timezone.utc))
+
+
+def _parse_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def _iso(value: datetime) -> str:

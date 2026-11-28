@@ -234,7 +234,7 @@ def test_installable_package(built_distributions, tmp_path, monkeypatch):
         assert result["recall_status"] == "empty", label
         assert result["recall_empty"] is True, label
         assert result["recall_code"] == "recall.empty", label
-        assert result["outcome_status"] == "unsupported", label
+        assert result["outcome_status"] == "failed", label
         assert result["maintenance_status"] == "unsupported", label
         assert result["closed"] is True, label
 

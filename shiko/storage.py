@@ -31,7 +31,7 @@ from .envelope import SourceEnvelope
 from .errors import StorageError
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -701,9 +701,38 @@ def _migration_10(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS recall_injections_session ON recall_injections (session_id, created_at)")
 
 
+def _migration_11(conn: sqlite3.Connection) -> None:
+    """Adaptive dynamics: separate strength clock and per-edge access counters."""
+    conn.execute("ALTER TABLE memory_dynamics ADD COLUMN strength_updated TEXT")
+    conn.execute(
+        "UPDATE memory_dynamics SET strength_updated=last_updated WHERE strength_updated IS NULL"
+    )
+    for statement in (
+        "ALTER TABLE memory_access ADD COLUMN outcome_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE memory_access ADD COLUMN unknown_feedback_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE memory_access ADD COLUMN last_used TEXT",
+        "ALTER TABLE memory_access ADD COLUMN last_feedback TEXT",
+    ):
+        conn.execute(statement)
+    for statement in (
+        "ALTER TABLE associations ADD COLUMN retrieval_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE associations ADD COLUMN injection_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE associations ADD COLUMN utilization_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE associations ADD COLUMN successful_use_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE associations ADD COLUMN failed_recall_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE associations ADD COLUMN outcome_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE associations ADD COLUMN unknown_feedback_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE associations ADD COLUMN last_retrieved TEXT",
+        "ALTER TABLE associations ADD COLUMN last_injected TEXT",
+        "ALTER TABLE associations ADD COLUMN last_used TEXT",
+        "ALTER TABLE associations ADD COLUMN last_feedback TEXT",
+    ):
+        conn.execute(statement)
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
-    _migration_7, _migration_8, _migration_9, _migration_10,
+    _migration_7, _migration_8, _migration_9, _migration_10, _migration_11,
 )
 
 

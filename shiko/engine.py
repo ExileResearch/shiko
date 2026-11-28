@@ -77,6 +77,7 @@ from .knowledge import KnowledgeBase
 from .owner import OwnerManifest, ensure_manifest, slugify_owner
 from .pipeline import IngestionPipeline
 from .queue import complete_by_kind, failed_jobs, is_pending, pending_count
+from .dynamics import bounded_reinforcement, hebbian_delta
 from .records import (
     Affect,
     ClassificationInput,
@@ -88,6 +89,7 @@ from .records import (
     create_memory,
     derive_memory,
     effective_activation_for,
+    effective_dynamics_for,
     entities_for_memory,
     evidence_roots,
     get_dynamics,
@@ -111,13 +113,16 @@ from .properties import (
     add_intention as add_intention_record,
     add_sensory as add_sensory_record,
     associations_for as associations_for_record,
+    effective_association as effective_association_record,
     get_access as get_access_record,
+    get_association as get_association_record,
     get_context as get_context_record,
     get_prediction as get_prediction_record,
     get_profile as get_profile_record,
     intentions as intentions_record,
     link_profile_memory as link_profile_memory_record,
     record_access as record_access_record,
+    record_association_access as record_association_access_record,
     register_profile as register_profile_record,
     set_context as set_context_record,
     set_prediction as set_prediction_record,
@@ -237,6 +242,7 @@ class Engine:
         self._graph_cache: AssociationGraph | None = None
         self._graph_signature: tuple[int, str] | None = None
         self._working_frames: dict[str, WorkingFrame] = {}
+        self._session_dynamics: dict[tuple[str, str], dict[str, Any]] = {}
         self._stage = ExtractionStage(self)
         self._pipeline = IngestionPipeline(
             store,
@@ -1468,6 +1474,140 @@ class Engine:
         self._ensure_open()
         return effective_activation_for(self._store, memory_id, at=at)
 
+    def effective_dynamics(self, memory_id: str, *, at: datetime | None = None) -> dict[str, Any] | None:
+        """Evaluate decayed activation and strength without writing a row or event."""
+        self._ensure_open()
+        return effective_dynamics_for(self._store, memory_id, at=at)
+
+    def reinforce_memory(
+        self, memory_id: str, *, amount: float = 0.1, at: datetime | None = None,
+        policy_version: str = "m5.policy.1", session_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Bounded reinforcement of accessibility; confidence is untouched."""
+        self._ensure_open()
+        current = self.effective_dynamics(memory_id, at=at)
+        activation = bounded_reinforcement(
+            (current or {}).get("effective_activation"), amount,
+        )
+        reinforcement = bounded_reinforcement(
+            (current or {}).get("reinforcement"), amount,
+        )
+        self.set_dynamics(
+            memory_id, activation=activation, reinforcement=reinforcement, at=at,
+        )
+        if session_id:
+            self.set_session_activation(
+                memory_id, session_id=session_id, activation=activation,
+            )
+        self.record_memory_event(
+            memory_id, "reinforced", at=at, policy_version=policy_version,
+            detail={"amount": float(amount), "activation": activation},
+        )
+        return self.effective_dynamics(memory_id, at=at)
+
+    def effective_association(
+        self, association_id: str, *, at: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        self._ensure_open()
+        return effective_association_record(self._store, association_id, at=at)
+
+    def record_association_access(
+        self, association_id: str, **fields: Any,
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        return record_association_access_record(self._store, association_id, **fields)
+
+    def set_session_activation(
+        self, memory_id: str, *, session_id: str,
+        activation: float | None = None, inhibition: float | None = None,
+    ) -> dict[str, Any]:
+        """Session-local activation/inhibition; deliberately not durable evidence."""
+        self._ensure_open()
+        if self.get_memory(memory_id) is None:
+            raise RecordError("session activation references an unknown memory", detail={"memory_id": memory_id})
+        key = (str(session_id or ""), memory_id)
+        state = dict(self._session_dynamics.get(key) or {})
+        if activation is not None:
+            state["activation"] = float(activation)
+        if inhibition is not None:
+            state["inhibition"] = float(inhibition)
+        state["updated_at"] = _utc_iso()
+        self._session_dynamics[key] = state
+        return {"session_id": key[0], "memory_id": memory_id, **state}
+
+    def get_session_activation(self, memory_id: str, *, session_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        state = self._session_dynamics.get((str(session_id or ""), memory_id))
+        return {"session_id": str(session_id or ""), "memory_id": memory_id, **state} if state else None
+
+    def clear_session_dynamics(self, session_id: str | None = None) -> None:
+        self._ensure_open()
+        if session_id is None:
+            self._session_dynamics.clear()
+            return
+        prefix = str(session_id)
+        for key in [item for item in self._session_dynamics if item[0] == prefix]:
+            self._session_dynamics.pop(key, None)
+
+    def coactivate(
+        self, memory_ids: Sequence[str], *, session_id: str = "", at: datetime | None = None,
+        amount: float = 0.05, relation_type: str = "co_activation",
+    ) -> list[dict[str, Any]]:
+        """Bounded Hebbian co-activation: strengthen edges, never evidence confidence."""
+        self._ensure_open()
+        ids = [str(item) for item in memory_ids if item]
+        if len(ids) < 2:
+            return []
+        memories = [self.get_memory(memory_id) for memory_id in ids]
+        if any(memory is None for memory in memories):
+            raise RecordError("co-activation references an unknown memory", detail={"memory_ids": ids})
+        moment = at or datetime.now(timezone.utc)
+        updated: list[dict[str, Any]] = []
+        for index, source in enumerate(ids):
+            for target in ids[index + 1:]:
+                source_dyn = self.effective_dynamics(source, at=moment) or {}
+                target_dyn = self.effective_dynamics(target, at=moment) or {}
+                delta = hebbian_delta(
+                    source_dyn.get("effective_activation"),
+                    target_dyn.get("effective_activation"),
+                    rate=0.1, cap=0.25,
+                ) or float(amount)
+                existing = next(
+                    (
+                        item for item in self.associations_for(source, direction="out")
+                        if item["target_id"] == target and item["relation_type"] == relation_type
+                    ),
+                    None,
+                )
+                if existing is None:
+                    assoc = self.add_association(
+                        source, target, relation_type=relation_type,
+                        weight=max(-1.0, min(1.0, delta)),
+                        confidence=None, activation=delta,
+                        reinforcement=delta, last_reinforced=_utc_iso_at(moment),
+                    )
+                else:
+                    weight = max(-1.0, min(1.0, float(existing.get("weight") or 0.0) + delta))
+                    assoc = self.update_association(
+                        existing["association_id"],
+                        weight=weight,
+                        activation=bounded_reinforcement(existing.get("activation"), delta),
+                        reinforcement=bounded_reinforcement(existing.get("reinforcement"), delta),
+                        last_reinforced=_utc_iso_at(moment),
+                    )
+                if session_id:
+                    self.set_session_activation(
+                        source, session_id=session_id,
+                        activation=(source_dyn.get("effective_activation") or 0.0) + delta,
+                    )
+                    self.set_session_activation(
+                        target, session_id=session_id,
+                        activation=(target_dyn.get("effective_activation") or 0.0) + delta,
+                    )
+                updated.append(assoc)
+        self._graph_cache = None  # association changes invalidate the derived graph
+        return updated
+
     def schema_map(self) -> list[dict[str, Any]]:
         self._ensure_open()
         return schema_map(self._store)
@@ -2416,23 +2556,59 @@ class Engine:
         )
 
     def record_outcome(
-        self, memory_id: str, *, signal: str, value: float | None = None, note: str = "",
+        self, memory_id: str, *, signal: str, value: float | None = None,
+        note: str = "", at: datetime | None = None, session_id: str = "",
     ) -> OutcomeResult:
-        """Feedback lands in milestone 5; the call is visible but does nothing yet."""
+        """Record an observed exposure, use or outcome without inventing evidence."""
         self._ensure_open()
-        diagnostic = Diagnostic(
-            "outcome.not_implemented",
-            "outcome feedback arrives in milestone 5",
-            Severity.WARNING,
-            {"memory_id": memory_id, "signal": signal, "value": value, "note": note},
+        if self.get_memory(memory_id) is None:
+            diagnostic = Diagnostic(
+                "outcome.unknown_memory",
+                "outcome feedback references a memory that is not in this store",
+                Severity.WARNING,
+                {"memory_id": memory_id, "signal": signal},
+            )
+            self._diagnostics.emit(diagnostic)
+            return OutcomeResult(
+                operation="record_outcome", status=Status.FAILED,
+                diagnostics=(diagnostic,), memory_id=memory_id, recorded=False,
+            )
+        name = str(signal or "").strip().lower()
+        recalled = name in {"exposure", "recalled", "retrieved", "seen"}
+        injected = name in {"injection", "injected"}
+        used = name in {"used", "use", "success", "successful", "failure", "failed"}
+        successful = name in {"success", "successful"}
+        failed = name in {"failure", "failed"}
+        feedback = {
+            "success": "success", "successful": "success",
+            "failure": "failure", "failed": "failure",
+            "used": "unknown", "use": "unknown", "unknown": "unknown",
+            "exposure": None, "recalled": None, "retrieved": None, "seen": None,
+            "injection": None, "injected": None,
+        }.get(name, "__invalid__")
+        if feedback == "__invalid__":
+            diagnostic = Diagnostic(
+                "outcome.unknown_signal",
+                "unrecognised outcome signal; feedback remains unknown",
+                Severity.WARNING,
+                {"memory_id": memory_id, "signal": signal},
+            )
+            self._diagnostics.emit(diagnostic)
+            return OutcomeResult(
+                operation="record_outcome", status=Status.UNSUPPORTED,
+                diagnostics=(diagnostic,), memory_id=memory_id, recorded=False,
+            )
+        access = self.record_memory_access(
+            memory_id, recalled=recalled, injected=injected, used=used,
+            successful=successful, failed=failed, feedback=feedback, at=at,
         )
-        self._diagnostics.emit(diagnostic)
+        self.record_memory_event(
+            memory_id, "outcome", at=at, policy_version="m5.policy.1",
+            detail={"signal": name, "value": value, "note": note, "session_id": session_id},
+        )
         return OutcomeResult(
-            operation="record_outcome",
-            status=Status.UNSUPPORTED,
-            diagnostics=(diagnostic,),
-            memory_id=memory_id,
-            recorded=False,
+            operation="record_outcome", status=Status.OK, memory_id=memory_id,
+            recorded=True, feedback=feedback or name, counters=access,
         )
 
     def maintain(self, *, budget_seconds: float = 1.0) -> MaintenanceResult:
@@ -2480,6 +2656,12 @@ class Engine:
 
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _utc_iso_at(value: datetime) -> str:
+    if value.tzinfo is None:
+        raise ValueError("timestamps must be timezone-aware")
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _parse_iso(value: str) -> datetime:

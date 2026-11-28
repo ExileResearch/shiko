@@ -835,13 +835,17 @@ def set_dynamics(
     if store.read_one("SELECT 1 FROM canonical_memories WHERE memory_id=?", (memory_id,)) is None:
         raise RecordError("dynamics reference an unknown memory", detail={"memory_id": memory_id})
     moment = _iso(at or datetime.now(timezone.utc))
+    activation_changed = any(value is not None for value in (activation, baseline_activation, reinforcement)) or decay_rate is not None
+    strength_changed = any(value is not None for value in (storage_strength, retrieval_strength)) or decay_rate is not None
+    activation_updated = moment if activation_changed else None
+    strength_updated = moment if strength_changed else None
     with store.transaction() as conn:
         conn.execute(
             """
             INSERT INTO memory_dynamics
                 (memory_id, activation, baseline_activation, storage_strength, retrieval_strength,
-                 reinforcement, decay_rate, last_updated, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 reinforcement, decay_rate, last_updated, strength_updated, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(memory_id) DO UPDATE SET
                 activation=COALESCE(excluded.activation, memory_dynamics.activation),
                 baseline_activation=COALESCE(excluded.baseline_activation, memory_dynamics.baseline_activation),
@@ -849,12 +853,13 @@ def set_dynamics(
                 retrieval_strength=COALESCE(excluded.retrieval_strength, memory_dynamics.retrieval_strength),
                 reinforcement=COALESCE(excluded.reinforcement, memory_dynamics.reinforcement),
                 decay_rate=COALESCE(excluded.decay_rate, memory_dynamics.decay_rate),
-                last_updated=excluded.last_updated,
+                last_updated=COALESCE(excluded.last_updated, memory_dynamics.last_updated),
+                strength_updated=COALESCE(excluded.strength_updated, memory_dynamics.strength_updated),
                 updated_at=excluded.updated_at
             """,
             (
                 memory_id, activation, baseline_activation, storage_strength, retrieval_strength,
-                reinforcement, decay_rate, moment, moment,
+                reinforcement, decay_rate, activation_updated, strength_updated, moment,
             ),
         )
 
@@ -862,7 +867,8 @@ def set_dynamics(
 def get_dynamics(store: Store, memory_id: str) -> dict[str, Any] | None:
     row = store.read_one(
         "SELECT activation, baseline_activation, storage_strength, retrieval_strength, "
-        "reinforcement, decay_rate, last_updated FROM memory_dynamics WHERE memory_id=?",
+        "reinforcement, decay_rate, last_updated, strength_updated, updated_at "
+        "FROM memory_dynamics WHERE memory_id=?",
         (memory_id,),
     )
     if row is None:
@@ -870,8 +876,39 @@ def get_dynamics(store: Store, memory_id: str) -> dict[str, Any] | None:
     return {
         "activation": row[0], "baseline_activation": row[1], "storage_strength": row[2],
         "retrieval_strength": row[3], "reinforcement": row[4], "decay_rate": row[5],
-        "last_updated": row[6],
+        "last_updated": row[6], "strength_updated": row[7], "updated_at": row[8],
     }
+
+
+def effective_dynamics_for(store: Store, memory_id: str, *, at: datetime | None = None) -> dict[str, Any] | None:
+    """Evaluate decayed activation and strength without writing either."""
+    record = get_dynamics(store, memory_id)
+    if record is None:
+        return None
+    moment = at or datetime.now(timezone.utc)
+    last = _parse_iso(record["last_updated"])
+    strength_last = _parse_iso(record["strength_updated"] or record["last_updated"])
+    return {
+        **record,
+        "effective_activation": _effective_activation(
+            record["activation"], record["decay_rate"], last, moment,
+        ),
+        "effective_storage_strength": _effective_activation(
+            record["storage_strength"], record["decay_rate"], strength_last, moment,
+        ),
+        "effective_retrieval_strength": _effective_activation(
+            record["retrieval_strength"], record["decay_rate"], strength_last, moment,
+        ),
+    }
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def effective_activation_for(store: Store, memory_id: str, *, at: datetime | None = None) -> float | None:
