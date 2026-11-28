@@ -665,3 +665,31 @@ def test_weight_ablation(tmp_path):
     assert base["final_score"] > ablated["final_score"]
     assert ablated["signals"]["association"] == base["signals"]["association"]
     engine.close()
+
+
+
+def test_graph_cache_rebuild(tmp_path):
+    """Phase 4.4.3 — the graph is derived, cached and rebuilt on changes."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    _event(engine, "alpha node", event_id="graph-1", at=at)
+    _event(engine, "beta node", event_id="graph-2", at=at)
+    alpha = _memory(engine, "alpha node", "graph-1", at=at)
+    beta = _memory(engine, "beta node", "graph-2", at=at)
+
+    first: dict = {}
+    engine.retrieve_candidates("alpha", trace=first)
+    assert first["graph"]["nodes"] == 0 and first["graph"]["edges"] == 0
+
+    engine.add_association(alpha["memory_id"], beta["memory_id"], relation_type="semantic", weight=0.8)
+    second: dict = {}
+    hits = engine.retrieve_candidates("alpha", trace=second)
+    assert second["graph"]["rebuilt"] is True
+    assert second["graph"]["edges"] == 1
+    assert any(item["memory_id"] == beta["memory_id"] for item in hits)
+
+    third: dict = {}
+    engine.retrieve_candidates("alpha", trace=third)
+    assert third["graph"]["rebuilt"] is False
+    assert third["graph"]["edges"] == 1
+    engine.close()

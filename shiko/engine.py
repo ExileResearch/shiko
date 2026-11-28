@@ -69,6 +69,7 @@ from .extraction import (
     negation_gaps,
     validate_candidate,
 )
+from .graph import AssociationGraph
 from .ingestion import ExtractionStage
 from .knowledge import KnowledgeBase
 from .owner import OwnerManifest, ensure_manifest, slugify_owner
@@ -231,6 +232,8 @@ class Engine:
         except Exception as exc:  # an unavailable encoder is a degraded path
             self._embedder = None
             self._embedder_error = str(exc)
+        self._graph_cache: AssociationGraph | None = None
+        self._graph_signature: tuple[int, str] | None = None
         self._stage = ExtractionStage(self)
         self._pipeline = IngestionPipeline(
             store,
@@ -1468,6 +1471,17 @@ class Engine:
 
     # -- later milestones ---------------------------------------------------
 
+    def _association_graph(self, *, force: bool = False) -> tuple[AssociationGraph, bool]:
+        row = self._store.read_one(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM associations"
+        )
+        signature = (int(row[0]) if row else 0, str(row[1]) if row else "")
+        if force or self._graph_cache is None or signature != self._graph_signature:
+            self._graph_cache = AssociationGraph.from_store(self._store)
+            self._graph_signature = signature
+            return self._graph_cache, True
+        return self._graph_cache, False
+
     def retrieve_candidates(
         self, query: str, *, limit: int = 20, filters: Mapping[str, Any] | None = None,
         deadline_ms: float | None = None, trace: dict[str, Any] | None = None,
@@ -1783,59 +1797,6 @@ class Engine:
                 add(str(memory_id), "temporal", 0.5)
             layers["temporal"]["candidates"] = len(hits) - before
 
-        competition_pairs: list[tuple[str, str, float]] = []
-        if exact is None and hits:
-            seed_limit = int(spec.get("association_seeds", 12) or 12)
-            hops = max(0, int(spec.get("association_hops", 2) or 2))
-            fanout = max(1, int(spec.get("association_fanout", 8) or 8))
-            min_weight = float(spec.get("association_min_weight", 0.05) or 0.05)
-            current = sorted(hits, key=lambda item: -hits[item]["score"])[:seed_limit]
-            seen_edges: set[str] = set()
-            expanded = 0
-            for _hop in range(hops):
-                if not current:
-                    break
-                placeholders = ",".join("?" for _ in current)
-                rows = self._store.read(
-                    "SELECT association_id, source_id, target_id, relation_type, weight, confidence, inhibition "
-                    "FROM associations WHERE (source_id IN (" + placeholders + ") OR target_id IN (" + placeholders + ")) "
-                    "AND (validity_to IS NULL OR validity_to > ?) "
-                    "ORDER BY COALESCE(weight, 0) DESC LIMIT ?",
-                    (*current, *current, now.isoformat().replace("+00:00", "Z"), seed_limit * fanout),
-                )
-                next_nodes: list[str] = []
-                for edge_id, source, target, relation, weight, _confidence, inhibition in rows:
-                    if edge_id in seen_edges:
-                        continue
-                    seen_edges.add(edge_id)
-                    weight_value = float(weight or 0.0)
-                    if abs(weight_value) < min_weight:
-                        continue
-                    if relation in {"competes", "contrast"} and source in hits and target in hits:
-                        competition_pairs.append((str(source), str(target), abs(weight_value)))
-                        continue
-                    for neighbor in (str(target), str(source)):
-                        is_new = neighbor not in hits
-                        entry = add(neighbor, "association", 0.35)
-                        if entry is not None:
-                            if is_new:
-                                expanded += 1
-                                next_nodes.append(neighbor)
-                            entry["association_weight"] = max(
-                                float(entry.get("association_weight", 0.0)),
-                                abs(weight_value) * float(_confidence or 0.5),
-                            )
-                            entry["association_paths"].append({
-                                "association_id": edge_id, "relation": relation,
-                                "from": source, "to": target, "weight": weight_value,
-                            })
-                current = next_nodes[:seed_limit]
-            layers["association"] = {
-                "status": "completed", "elapsed_ms": 0.0,
-                "candidates": expanded,
-            }
-            trace["association_edges"] = len(seen_edges)
-
         if spec.get("include_archive"):
             before = len(hits)
             events = run_layer(
@@ -1956,6 +1917,65 @@ class Engine:
                 add(str(memory_id), "repair", 0.6)
             layers["repair"]["candidates"] = len(hits) - before
 
+        competition_pairs: list[tuple[str, str, float]] = []
+        if exact is None and hits:
+            seed_limit = int(spec.get("association_seeds", 12) or 12)
+            hops = max(0, int(spec.get("association_hops", 2) or 2))
+            fanout = max(1, int(spec.get("association_fanout", 8) or 8))
+            min_weight = float(spec.get("association_min_weight", 0.05) or 0.05)
+            current = sorted(hits, key=lambda item: -hits[item]["score"])[:seed_limit]
+            graph, rebuilt = self._association_graph()
+            seed_miss = any(not graph.has_node(node) for node in current)
+            if seed_miss:
+                graph, rebuilt = self._association_graph(force=True)
+                seed_miss = any(not graph.has_node(node) for node in current)
+            seen_edges: set[str] = set()
+            expanded = 0
+            for _hop in range(hops):
+                if not current:
+                    break
+                next_nodes: list[str] = []
+                for node in current:
+                    for edge in graph.neighbors(node, limit=fanout):
+                        if edge.association_id in seen_edges:
+                            continue
+                        seen_edges.add(edge.association_id)
+                        if abs(edge.weight) < min_weight:
+                            continue
+                        if edge.relation_type in {"competes", "contrast"} and edge.source_id in hits and edge.target_id in hits:
+                            competition_pairs.append((edge.source_id, edge.target_id, abs(edge.weight)))
+                            continue
+                        for neighbor in (edge.target_id, edge.source_id):
+                            if neighbor == node:
+                                continue
+                            is_new = neighbor not in hits
+                            entry = add(neighbor, "association", 0.35)
+                            if entry is not None:
+                                if is_new:
+                                    expanded += 1
+                                    next_nodes.append(neighbor)
+                                entry["association_weight"] = max(
+                                    float(entry.get("association_weight", 0.0)),
+                                    abs(edge.weight) * float(edge.confidence or 0.5),
+                                )
+                                entry["association_paths"].append({
+                                    "association_id": edge.association_id,
+                                    "relation": edge.relation_type,
+                                    "from": edge.source_id, "to": edge.target_id,
+                                    "weight": edge.weight,
+                                })
+                current = next_nodes[:seed_limit]
+            layers["association"] = {
+                "status": "completed", "elapsed_ms": 0.0,
+                "candidates": expanded,
+            }
+            trace["association_edges"] = len(seen_edges)
+            trace["graph"] = {
+                "nodes": graph.node_count, "edges": graph.edge_count,
+                "rebuilt": rebuilt, "seed_miss": seed_miss,
+                "generation": list(self._graph_signature or ()),
+            }
+
         for disabled in ("archive", "kb", "skills", "affective", "contextual", "prospective", "structural", "repair"):
             layers.setdefault(disabled, {
                 "status": "disabled", "elapsed_ms": 0.0, "candidates": 0,
@@ -1993,6 +2013,8 @@ class Engine:
             "confidence": 0.10, "association": 0.10, "familiarity": 0.05,
             "storage_strength": 0.05, "reinforcement": 0.05,
             "novelty": 0.03, "surprise": 0.03, "inhibition": 0.10,
+            "affective_salience": 0.04, "state_congruence": 0.03,
+            "context_congruence": 0.03, "goal_congruence": 0.03,
         }
         weights = {**weight_defaults, **dict(spec.get("weights") or {})}
         max_rrf = max((float(entry["score"]) for entry in hits.values()), default=1.0) or 1.0
@@ -2023,6 +2045,27 @@ class Engine:
             )
             novelty = float(prediction[0] or 0.0) if prediction else 0.0
             surprise = float(prediction[1] or 0.0) if prediction else 0.0
+            affect = self._store.read_one(
+                "SELECT valence, arousal, confidence FROM memory_affect WHERE memory_id=?",
+                (entry["memory_id"],),
+            )
+            affective_salience = (
+                abs(float(affect[0] or 0.0)) * float(affect[1] or 0.0) * float(affect[2] or 1.0)
+                if affect else 0.0
+            )
+            context_row = self._store.read_one(
+                "SELECT encoding_context, state_json, goals_json, tasks_json "
+                "FROM memory_context WHERE memory_id=?",
+                (entry["memory_id"],),
+            )
+
+            def overlap(value: Any) -> float:
+                words = set(_terms(str(value or "")))
+                return len(set(cue_tokens) & words) / max(1, len(set(cue_tokens)))
+
+            state_congruence = overlap(context_row[1]) if context_row else 0.0
+            context_congruence = overlap(" ".join(str(context_row[i] or "") for i in (0, 3))) if context_row else 0.0
+            goal_congruence = overlap(context_row[2]) if context_row else 0.0
             signals = {
                 "rrf": float(entry["score"]) / max_rrf,
                 "activation": activation,
@@ -2035,6 +2078,10 @@ class Engine:
                 "reinforcement": reinforcement,
                 "novelty": novelty,
                 "surprise": surprise,
+                "affective_salience": affective_salience,
+                "state_congruence": state_congruence,
+                "context_congruence": context_congruence,
+                "goal_congruence": goal_congruence,
                 "inhibition": inhibition,
             }
             entry["signals"] = signals
@@ -2051,6 +2098,10 @@ class Engine:
                 + weights["reinforcement"] * reinforcement
                 + weights["novelty"] * novelty
                 + weights["surprise"] * surprise
+                + weights["affective_salience"] * affective_salience
+                + weights["state_congruence"] * state_congruence
+                + weights["context_congruence"] * context_congruence
+                + weights["goal_congruence"] * goal_congruence
                 - weights["inhibition"] * inhibition
             )
 
