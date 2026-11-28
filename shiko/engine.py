@@ -2355,7 +2355,7 @@ class Engine:
         def memory_line(item: dict[str, Any]) -> str:
             labels = list(item["paths"])
             if item.get("kind"):
-                labels.append(str(item["kind"]))
+                labels.append(f"kind={item['kind']}")
             if item.get("event_time"):
                 labels.append(str(item["event_time"])[:10])
             if item.get("confidence") is not None:
