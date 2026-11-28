@@ -101,7 +101,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         self._last_error: Diagnostic | None = None
         self._owner_hint = ""
         self._closed = False
-        self._warm: dict[str, tuple[float, str, int]] = {}
+        self._warm: dict[str, tuple[float, Any]] = {}
         self._warm_lock = threading.Lock()
         self._last_recall_status = None
         self._prefetch_budget = int(os.environ.get("SHIKO_BAND_TOKENS") or os.environ.get("SHIKO_PREFETCH_TOKENS", "1600") or 1600)
@@ -234,14 +234,16 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         session = session_id or self._session_id
         warm = self._take_warm(session)
         if warm is not None:
-            context, count = warm
+            result = warm
+            context, count = result.context, len(result.memory_ids)
             self._last_recall_status = _RecallStatus("SHIKO", count) if count else None
+            self._record_warm_injection(result, session)
         else:
             try:
                 result = self._engine.recall(
                     query, budget_tokens=self._prefetch_budget,
                     deadline_ms=float(os.environ.get("SHIKO_RECALL_DEADLINE_MS", "1200") or 1200),
-                    session_id=session,
+                    session_id=session, turn=self._turn_index, source="hermes",
                 )
             except Exception as exc:
                 self._report("adapter.recall_failed", str(exc), {"session_id": session})
@@ -264,12 +266,13 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
                 result = self._engine.recall(
                     query, budget_tokens=self._prefetch_budget,
                     deadline_ms=float(os.environ.get("SHIKO_RECALL_DEADLINE_MS", "1200") or 1200),
-                    session_id=session,
+                    session_id=session, turn=self._turn_index, source="hermes",
+                    record_injection=False,
                 )
             except Exception:
                 return
             with self._warm_lock:
-                self._warm[session] = (time.monotonic(), result.context, len(result.memory_ids))
+                self._warm[session] = (time.monotonic(), result)
 
         threading.Thread(target=run, name="shiko-prefetch", daemon=True).start()
 
@@ -279,15 +282,35 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
     def system_prompt_block(self) -> str:
         return ""
 
-    def _take_warm(self, session: str) -> tuple[str, int] | None:
+    def _take_warm(self, session: str):
         with self._warm_lock:
             entry = self._warm.pop(session, None)
         if entry is None:
             return None
-        created, context, count = entry
+        created, result = entry
         if time.monotonic() - created > self._prefetch_ttl:
             return None
-        return context, count
+        return result
+
+    def _record_warm_injection(self, result, session: str) -> None:
+        if self._engine is None:
+            return
+        try:
+            self._engine.record_injection(
+                session_id=session, turn=self._turn_index, source="hermes-warm",
+                status=result.status.value, sections={"warm": True},
+                memory_ids=result.memory_ids, external_refs=result.external_refs,
+                token_count=result.tokens_estimated, elapsed_ms=result.elapsed_ms,
+                degraded=result.degraded_layers,
+                envelope={
+                    "matched_count": result.matched_count,
+                    "included_count": result.included_count,
+                    "excluded_by_budget": result.excluded_by_budget,
+                    "recall_path": list(result.recall_path),
+                },
+            )
+        except Exception:
+            pass
 
     # -- capture ------------------------------------------------------------
 

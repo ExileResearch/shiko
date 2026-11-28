@@ -31,7 +31,7 @@ from .envelope import SourceEnvelope
 from .errors import StorageError
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -676,9 +676,34 @@ def _migration_9(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migration_10(conn: sqlite3.Connection) -> None:
+    """Durable recall-band injection records for audit and warm-prefetch status."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS recall_injections (
+            injection_id TEXT PRIMARY KEY,
+            owner_id     TEXT NOT NULL,
+            session_id   TEXT NOT NULL,
+            turn         INTEGER,
+            source       TEXT NOT NULL DEFAULT 'python',
+            status       TEXT NOT NULL,
+            sections_json TEXT NOT NULL DEFAULT '{}',
+            memory_ids_json TEXT NOT NULL DEFAULT '[]',
+            external_refs_json TEXT NOT NULL DEFAULT '[]',
+            token_count  INTEGER NOT NULL DEFAULT 0,
+            elapsed_ms   REAL,
+            degraded_json TEXT NOT NULL DEFAULT '[]',
+            envelope_json TEXT NOT NULL DEFAULT '{}',
+            created_at   TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS recall_injections_session ON recall_injections (session_id, created_at)")
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
-    _migration_7, _migration_8, _migration_9,
+    _migration_7, _migration_8, _migration_9, _migration_10,
 )
 
 

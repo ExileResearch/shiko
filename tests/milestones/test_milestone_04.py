@@ -693,3 +693,52 @@ def test_graph_cache_rebuild(tmp_path):
     assert third["graph"]["rebuilt"] is False
     assert third["graph"]["edges"] == 1
     engine.close()
+
+
+
+def test_working_memory_and_prompt_band(tmp_path):
+    """Phase 4.5 — frame, labelled band, quotas and injection audit."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    _event(engine, "The wrist camera is heavy.", event_id="band-1", at=at)
+    memory = _memory(engine, "The wrist camera is heavy.", "band-1", at=at, confidence=0.9)
+    engine.set_context(memory["memory_id"], goals=["mount the wrist camera"], tasks=["measure payload"])
+    engine.add_intention(
+        "measure the wrist camera payload", memory_id=memory["memory_id"],
+        status="pending", triggers=["next run"],
+    )
+    episode = engine.start_episode(
+        "Wrist camera mount", goal="fit the camera", session_id="m4", at=at,
+    )
+
+    frame = engine.get_working_frame("m4", query="wrist camera")
+    assert frame.session_id == "m4"
+    assert "wrist camera" in frame.goal.lower() or frame.tasks
+    assert frame.recent
+    assert any("payload" in item.lower() for item in frame.intentions)
+
+    recalled = engine.recall("wrist camera", session_id="m4", budget_tokens=1600, turn=1)
+    assert recalled.status is Status.OK
+    assert recalled.injection_id
+    assert recalled.tokens_estimated <= 1600
+    assert "<shiko-working-memory>" in recalled.context
+    assert "<shiko-episodes>" in recalled.context
+    assert "<shiko-recalled>" in recalled.context
+    assert "The wrist camera is heavy." in recalled.context
+    assert "unverified" not in recalled.context.lower()
+    assert episode["episode_id"] in recalled.context
+
+    log = engine.injection_log(session_id="m4")
+    assert log and log[0]["turn"] == 1
+    assert log[0]["sections"]["working"] is True
+    assert memory["memory_id"] in log[0]["memory_ids"]
+    assert log[0]["token_count"] == recalled.tokens_estimated
+
+    first = engine.get_working_frame("m4", ttl_seconds=0.01)
+    time.sleep(0.03)
+    second = engine.get_working_frame("m4", ttl_seconds=0.01)
+    assert second is not first
+
+    engine.clear_working_frame("m4")
+    assert "m4" not in engine._working_frames
+    engine.close()

@@ -23,10 +23,11 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from ._version import __version__
 from .archive import Archive
+from .band import assemble_band
 from .diagnostics import Diagnostics
 from .envelope import (
     Actor,
@@ -70,6 +71,7 @@ from .extraction import (
     validate_candidate,
 )
 from .graph import AssociationGraph
+from .working import WorkingFrame, build_working_frame
 from .ingestion import ExtractionStage
 from .knowledge import KnowledgeBase
 from .owner import OwnerManifest, ensure_manifest, slugify_owner
@@ -234,6 +236,7 @@ class Engine:
             self._embedder_error = str(exc)
         self._graph_cache: AssociationGraph | None = None
         self._graph_signature: tuple[int, str] | None = None
+        self._working_frames: dict[str, WorkingFrame] = {}
         self._stage = ExtractionStage(self)
         self._pipeline = IngestionPipeline(
             store,
@@ -1471,6 +1474,86 @@ class Engine:
 
     # -- later milestones ---------------------------------------------------
 
+    def get_working_frame(
+        self, session_id: str, *, query: str = "", ttl_seconds: float = 300.0,
+        force: bool = False,
+    ) -> WorkingFrame:
+        """Return the current derived frame, rebuilding it after TTL expiry."""
+        self._ensure_open()
+        session = str(session_id or "")
+        frame = self._working_frames.get(session)
+        if frame is not None:
+            frame.ttl_seconds = max(0.001, float(ttl_seconds))
+            if not force and not frame.expired():
+                return frame
+        frame = build_working_frame(self._store, session, query)
+        frame.ttl_seconds = max(0.001, float(ttl_seconds))
+        self._working_frames[session] = frame
+        return frame
+
+    def clear_working_frame(self, session_id: str) -> None:
+        self._working_frames.pop(str(session_id or ""), None)
+
+    def record_injection(
+        self, *, session_id: str, turn: int | None = None, source: str = "python",
+        status: str = "ok", sections: Mapping[str, Any] | None = None,
+        memory_ids: Sequence[str] = (), external_refs: Sequence[Mapping[str, Any]] = (),
+        token_count: int = 0, elapsed_ms: float | None = None,
+        degraded: Sequence[str] = (), envelope: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Persist one recall-band injection for audit and diagnostics."""
+        self._ensure_open()
+        injection_id = new_id("inj")
+        try:
+            with self._store.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO recall_injections "
+                    "(injection_id, owner_id, session_id, turn, source, status, sections_json, "
+                    "memory_ids_json, external_refs_json, token_count, elapsed_ms, degraded_json, "
+                    "envelope_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        injection_id, self.owner_id, str(session_id or ""), turn, str(source),
+                        str(status), json.dumps(_json_safe(sections or {}), sort_keys=True),
+                        json.dumps(list(memory_ids), sort_keys=True),
+                        json.dumps([_json_safe(item) for item in external_refs], sort_keys=True),
+                        int(token_count), elapsed_ms,
+                        json.dumps(list(degraded), sort_keys=True),
+                        json.dumps(_json_safe(envelope or {}), sort_keys=True),
+                        _utc_iso(),
+                    ),
+                )
+        except Exception as exc:
+            self._diagnostics.emit(Diagnostic(
+                "recall.injection_record_failed", f"could not record injection: {exc}",
+                Severity.WARNING, {"session_id": session_id},
+            ))
+            return None
+        return injection_id
+
+    def injection_log(self, *, session_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        self._ensure_open()
+        if session_id is None:
+            rows = self._store.read(
+                "SELECT injection_id, session_id, turn, source, status, sections_json, memory_ids_json, "
+                "external_refs_json, token_count, elapsed_ms, degraded_json, envelope_json, created_at "
+                "FROM recall_injections ORDER BY created_at DESC LIMIT ?", (int(limit),),
+            )
+        else:
+            rows = self._store.read(
+                "SELECT injection_id, session_id, turn, source, status, sections_json, memory_ids_json, "
+                "external_refs_json, token_count, elapsed_ms, degraded_json, envelope_json, created_at "
+                "FROM recall_injections WHERE session_id=? ORDER BY created_at DESC LIMIT ?",
+                (str(session_id), int(limit)),
+            )
+        return [{
+            "injection_id": row[0], "session_id": row[1], "turn": row[2], "source": row[3],
+            "status": row[4], "sections": json.loads(row[5] or "{}"),
+            "memory_ids": json.loads(row[6] or "[]"), "external_refs": json.loads(row[7] or "[]"),
+            "token_count": int(row[8]), "elapsed_ms": row[9],
+            "degraded": json.loads(row[10] or "[]"), "envelope": json.loads(row[11] or "{}"),
+            "created_at": row[12],
+        } for row in rows]
+
     def _association_graph(self, *, force: bool = False) -> tuple[AssociationGraph, bool]:
         row = self._store.read_one(
             "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM associations"
@@ -2157,9 +2240,10 @@ class Engine:
     def recall(
         self, query: str, *, limit: int = 8, budget_tokens: int = 1600,
         filters: Mapping[str, Any] | None = None, deadline_ms: float | None = None,
-        session_id: str = "",
+        session_id: str = "", turn: int | None = None, source: str = "python",
+        record_injection: bool = True,
     ) -> RecallResult:
-        """Fuse candidates and return a bounded, source-labelled envelope."""
+        """Fuse candidates, assemble the labelled band and record the injection."""
         self._ensure_open()
         started = time.perf_counter()
         trace: dict[str, Any] = {}
@@ -2187,10 +2271,19 @@ class Engine:
                  "layers": early_degraded},
             )
             self._diagnostics.emit(diagnostic)
+            injection_id = None
+            if record_injection and session_id:
+                injection_id = self.record_injection(
+                    session_id=session_id, turn=turn, source=source,
+                    status="degraded" if early_degraded else "empty", sections={},
+                    token_count=0, degraded=early_degraded,
+                    envelope={"matched_count": 0, "included_count": 0},
+                )
             return RecallResult(
                 operation="recall", status=Status.DEGRADED if early_degraded else Status.EMPTY,
                 diagnostics=(diagnostic,), budget_tokens=budget_tokens,
                 layer_trace=early_trace, degraded_layers=tuple(early_degraded),
+                injection_id=injection_id,
             )
 
         max_chars = max(20, int(budget_tokens) * 4)
@@ -2246,6 +2339,10 @@ class Engine:
         selected_paths = sorted({path for item in selected for path in item["paths"]})
         if selected_external:
             selected_paths.append("kb")
+        external_refs = tuple({
+            "ref": item.get("ref"), "title": item.get("title"), "path": item.get("path"),
+            "snippet": item.get("snippet"), "score": item.get("score"),
+        } for item in selected_external)
         excluded_refs = tuple(
             {"memory_id": item["memory_id"], "title": item["content"][:80]}
             for item in excluded[:10]
@@ -2253,28 +2350,58 @@ class Engine:
             {"memory_id": memory_id, "title": ""}
             for memory_id in (trace.get("session_excluded_ids") or [])[:10]
         )
-        external_refs = tuple({
-            "ref": item.get("ref"), "title": item.get("title"), "path": item.get("path"),
-            "snippet": item.get("snippet"), "score": item.get("score"),
-        } for item in selected_external)
         excluded_count = max(len(excluded), matched - len(selected))
+
+        def memory_line(item: dict[str, Any]) -> str:
+            labels = list(item["paths"])
+            if item.get("kind"):
+                labels.append(str(item["kind"]))
+            if item.get("event_time"):
+                labels.append(str(item["event_time"])[:10])
+            if item.get("confidence") is not None:
+                labels.append(f"conf={float(item['confidence']):.2f}")
+            return f"[{'; '.join(labels)}] {item['content']}"
+
+        memory_lines = [memory_line(item) for item in selected]
+        external_lines = [f"[kb] {item.get('title', '')}: {item.get('snippet', '')}" for item in selected_external]
+        frame = self.get_working_frame(session_id, query=query) if session_id else WorkingFrame("")
+        context, sections, token_count = assemble_band(
+            self._store, session_id=session_id, frame=frame,
+            memory_lines=memory_lines, external_lines=external_lines,
+            budget_tokens=budget_tokens,
+        )
+        sections.update({
+            "matched_count": matched, "included_count": len(selected),
+            "excluded_by_budget": excluded_count, "recall_path": selected_paths,
+        })
+        envelope = {
+            "matched_count": matched, "included_count": len(selected),
+            "excluded_by_budget": excluded_count, "minimum_budget": minimum_budget,
+            "truncated": excluded_count > 0, "tokens_estimated": token_count,
+            "recall_path": selected_paths, "degraded_layers": degraded,
+        }
         elapsed = (time.perf_counter() - started) * 1000.0
+        injection_id = None
+        if record_injection and session_id:
+            injection_id = self.record_injection(
+                session_id=session_id, turn=turn, source=source, status=status.value,
+                sections=sections, memory_ids=[item["memory_id"] for item in selected],
+                external_refs=external_refs, token_count=token_count, elapsed_ms=round(elapsed, 3),
+                degraded=degraded, envelope=envelope,
+            )
         return RecallResult(
             operation="recall", status=status,
-            diagnostics=tuple(diagnostics),
-            context="\n".join(
-                [f"[{', '.join(item['paths'])}] {item['content']}" for item in selected]
-                + [f"[kb] {item.get('title', '')}: {item.get('snippet', '')}" for item in selected_external]
-            ),
+            diagnostics=tuple(diagnostics), context=context,
             memory_ids=tuple(item["memory_id"] for item in selected),
             elapsed_ms=round(elapsed, 3), budget_tokens=budget_tokens,
             matched_count=matched, included_count=len(selected),
             excluded_by_budget=excluded_count,
             excluded_refs=excluded_refs[:10], minimum_budget=minimum_budget,
-            truncated=excluded_count > 0, tokens_estimated=(chars + 3) // 4 if chars else 0,
+            truncated=excluded_count > 0, tokens_estimated=token_count,
             recall_path=tuple(selected_paths), degraded_layers=tuple(degraded),
             layer_trace=layer_trace, candidate_trace=candidate_trace,
             external_refs=external_refs, baseline_order=baseline_order,
+            injection_id=injection_id,
         )
 
     def record_outcome(

@@ -208,6 +208,7 @@ class RecallResult(Result):
     candidate_trace: tuple[dict[str, Any], ...] = ()
     external_refs: tuple[dict[str, Any], ...] = ()
     baseline_order: tuple[str, ...] = ()
+    injection_id: str | None = None
 
     @classmethod
     def unavailable(cls, *, reason: str, code: str = "recall.unavailable") -> "RecallResult":
@@ -237,6 +238,7 @@ class RecallResult(Result):
             "candidate_trace": [dict(item) for item in self.candidate_trace],
             "external_refs": [dict(item) for item in self.external_refs],
             "baseline_order": list(self.baseline_order),
+            "injection_id": self.injection_id,
         }
 
 
