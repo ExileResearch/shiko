@@ -272,7 +272,8 @@ def test_provider_continuity(tmp_path):
         evidence=(EvidenceInput(user_event["event_id"]),), subject_kind="device", subject_id="camera",
         event_time=datetime(2026, 11, 24, 9, 0, tzinfo=timezone.utc),
     ))
-    provider._warm.clear()
+    provider._recent_event_ids.clear()
+    provider._invalidate_warm("session-1", reason="test")
     context = provider.prefetch("How heavy is the wrist camera?")
     assert context.startswith("<shiko-memory>") and "The wrist camera is heavy." in context
     status = provider.recall_status()
@@ -362,6 +363,146 @@ def test_prefetch_warm_and_expiry(tmp_path):
     second = provider.prefetch("camera", session_id="warm-1")
     assert second.startswith("<shiko-memory>")
     assert provider.recall_status() is not None
+    provider.shutdown()
+
+
+def test_two_phase_prefetch(tmp_path):
+    """Phase 4.6 — a warm cue is consumed once; stale and cross-session bands never leak."""
+    home = tmp_path / "two-phase-home"
+    home.mkdir()
+    provider = ShikoProvider()
+    provider.initialize("phase46", hermes_home=str(home), platform="unit")
+    engine = provider.engine
+    assert engine is not None
+    at = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
+
+    _event(engine, "The wrist camera is heavy.", event_id="phase46-1", at=at)
+    _memory(engine, "The wrist camera is heavy.", "phase46-1", at=at, confidence=0.9)
+    for index in range(12):
+        event_id = f"phase46-noise-{index}"
+        _event(engine, f"workshop note {index}", event_id=event_id, at=at)
+        _memory(engine, f"workshop note {index}", event_id, at=at)
+
+    provider._recent_event_ids.clear()
+    real_recall = engine.recall
+
+    def delayed_recall(*args, **kwargs):
+        # Make the difference between a cold recall and a warm consume visible.
+        time.sleep(0.05)
+        return real_recall(*args, **kwargs)
+
+    engine.recall = delayed_recall
+
+    cold_started = time.perf_counter()
+    cold = provider.prefetch("wrist camera", session_id="phase46")
+    cold_elapsed = time.perf_counter() - cold_started
+    assert "The wrist camera is heavy." in cold
+    assert provider.last_prefetch_mode == "cold"
+
+    provider.queue_prefetch("wrist camera", session_id="phase46")
+    for _ in range(200):
+        if provider._warm:
+            break
+        time.sleep(0.01)
+    assert "phase46" in provider._warm
+    queued = provider._warm["phase46"]
+    assert queued.fingerprint and queued.epoch == provider._session_epoch("phase46")
+
+    warm_started = time.perf_counter()
+    warm = provider.prefetch("wrist camera", session_id="phase46")
+    warm_elapsed = time.perf_counter() - warm_started
+    assert warm == cold
+    assert provider.last_prefetch_mode == "warm"
+    assert warm_elapsed < cold_elapsed
+    assert not provider._warm, "a warm band is consumed once"
+
+    log = engine.injection_log(session_id="phase46")
+    sources = [item["source"] for item in log]
+    assert "hermes" in sources and "hermes-warm" in sources
+    warm_rows = [item for item in log if item["source"] == "hermes-warm"]
+    assert warm_rows and warm_rows[0]["sections"]["prefetch"] == "warm"
+    codes = {item.code for item in engine.diagnostics.recent()}
+    assert {"adapter.prefetch_cold", "adapter.prefetch_warm"} <= codes
+
+    # A different cue discards the queued band and falls back to cold recall.
+    provider.queue_prefetch("wrist camera", session_id="phase46")
+    for _ in range(200):
+        if provider._warm:
+            break
+        time.sleep(0.01)
+    mismatch = provider.prefetch("hammer", session_id="phase46")
+    assert provider.last_prefetch_mode == "cold"
+    assert not provider._warm
+    assert "The wrist camera is heavy." not in mismatch
+
+    # An expired entry is discarded, not injected as fresh.
+    provider._prefetch_ttl = 0.01
+    provider.queue_prefetch("wrist camera", session_id="phase46")
+    for _ in range(200):
+        if provider._warm:
+            break
+        time.sleep(0.01)
+    time.sleep(0.03)
+    stale = provider.prefetch("wrist camera", session_id="phase46")
+    assert provider.last_prefetch_mode == "cold"
+    assert not provider._warm
+    assert "The wrist camera is heavy." in stale
+    assert "adapter.prefetch_stale" in {item.code for item in engine.diagnostics.recent()}
+    provider._prefetch_ttl = 30.0
+
+    # A queue that completes after a session switch must not repopulate the old
+    # session's cache.
+    provider.queue_prefetch("wrist camera", session_id="phase46")
+    provider.on_session_switch("phase46-next", reset=True)
+    time.sleep(0.15)
+    assert "phase46" not in provider._warm
+    assert "phase46-next" not in provider._warm
+    next_context = provider.prefetch("wrist camera", session_id="phase46-next")
+    assert provider.last_prefetch_mode == "cold"
+    assert "The wrist camera is heavy." in next_context
+
+    # The event that produced the current turn is never retrieved by the next
+    # prefetch; the engine receives both user and assistant event exclusions.
+    provider.sync_turn("The gimbal needs a brace.", "noted", session_id="phase46-turn")
+    turn_events = engine.events(session_id="phase46-turn")
+    user_event = next(
+        item for item in turn_events if item["source_kind"] == "hermes.turn.user"
+    )
+    assistant_event = next(
+        item for item in turn_events if item["source_kind"] == "hermes.turn.assistant"
+    )
+    current = engine.create_memory(MemoryDraft(
+        kind="semantic", content="The gimbal needs a brace.",
+        evidence=(EvidenceInput(user_event["event_id"]),),
+        event_time=at, confidence=0.8,
+    ))
+    assert current["memory_id"] in {
+        item["memory_id"] for item in engine.retrieve_candidates("gimbal")
+    }
+    excluded = engine.retrieve_candidates(
+        "gimbal",
+        filters={
+            "exclude_event_ids": [user_event["event_id"], assistant_event["event_id"]],
+        },
+    )
+    assert current["memory_id"] not in {item["memory_id"] for item in excluded}
+
+    provider._invalidate_warm("phase46-turn", reason="test")
+    seen: dict = {}
+
+    def spy_recall(*args, **kwargs):
+        seen["filters"] = kwargs.get("filters")
+        return delayed_recall(*args, **kwargs)
+
+    engine.recall = spy_recall
+    current_context = provider.prefetch("gimbal", session_id="phase46-turn")
+    assert provider.last_prefetch_mode == "cold"
+    assert "The gimbal needs a brace." not in current_context
+    assert seen["filters"] is not None
+    assert set(seen["filters"]["exclude_event_ids"]) == set(
+        provider._recent_event_ids["phase46-turn"]
+    )
+    engine.recall = real_recall
     provider.shutdown()
 
 

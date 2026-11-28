@@ -1575,7 +1575,9 @@ class Engine:
         This is the candidate stage, not the fused recall band. Each hit carries
         the pathways that found it; 4.2 adds RRF, deadlines and the envelope.
         Filters are applied before a candidate is admitted, including owner,
-        status and evidence visibility.
+        status and evidence visibility. ``exclude_event_id`` and
+        ``exclude_event_ids`` remove memories whose evidence includes an event
+        the host has just placed in the current turn.
         """
         self._ensure_open()
         spec = dict(filters or {})
@@ -1594,6 +1596,15 @@ class Engine:
         time_end = _optional_time(spec.get("time_end"))
         now = datetime.now(timezone.utc)
         exclude_event_id = str(spec.get("exclude_event_id") or "")
+        raw_exclusions = spec.get("exclude_event_ids")
+        if isinstance(raw_exclusions, str):
+            exclude_event_ids = {raw_exclusions}
+        elif raw_exclusions:
+            exclude_event_ids = {str(item) for item in raw_exclusions if item}
+        else:
+            exclude_event_ids = set()
+        if exclude_event_id:
+            exclude_event_ids.add(exclude_event_id)
         query_text = str(query or "").strip()
 
         def _terms(value: str) -> set[str]:
@@ -1727,7 +1738,7 @@ class Engine:
             evidence = memory.get("evidence") or []
             if not evidence:
                 return False
-            if exclude_event_id and any(link.get("event_id") == exclude_event_id for link in evidence):
+            if exclude_event_ids and any(link.get("event_id") in exclude_event_ids for link in evidence):
                 return False
             visible = False
             for link in evidence:

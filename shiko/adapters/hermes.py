@@ -18,6 +18,7 @@ Two rules shape the implementation:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ import re
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +78,35 @@ def _truthy(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _DISABLED_VALUES
 
 
+def _cue_fingerprint(
+    query: str, session: str, budget_tokens: int, exclude_event_ids: tuple[str, ...] = (),
+) -> str:
+    """Stable identity for one warm-recall cue.
+
+    The fingerprint deliberately includes the session and the current-turn
+    exclusions: the same words in another session, or with a different event
+    excluded, must not reuse a cached result.
+    """
+    payload = {
+        "query": " ".join(str(query or "").strip().lower().split()),
+        "session": str(session or ""),
+        "budget": int(budget_tokens),
+        "exclude": sorted(str(item) for item in exclude_event_ids if item),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+@dataclass(frozen=True)
+class _WarmRecall:
+    """One queued recall, consumed at most once by a matching prefetch."""
+
+    created: float
+    fingerprint: str
+    result: Any
+    epoch: int
+
+
 def _identity_name(identity: Any) -> str:
     if isinstance(identity, str):
         return identity.strip()
@@ -101,8 +132,11 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         self._last_error: Diagnostic | None = None
         self._owner_hint = ""
         self._closed = False
-        self._warm: dict[str, tuple[float, Any]] = {}
+        self._warm: dict[str, _WarmRecall] = {}
         self._warm_lock = threading.Lock()
+        self._warm_epochs: dict[str, int] = {}
+        self._recent_event_ids: dict[str, tuple[str, ...]] = {}
+        self._last_recall_mode = ""
         self._last_recall_status = None
         self._prefetch_budget = int(os.environ.get("SHIKO_BAND_TOKENS") or os.environ.get("SHIKO_PREFETCH_TOKENS", "1600") or 1600)
         self._prefetch_ttl = float(os.environ.get("SHIKO_PREFETCH_TTL", "30") or 30)
@@ -125,6 +159,15 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
     @property
     def primary_context(self) -> bool:
         return self._primary
+
+    @property
+    def last_prefetch_mode(self) -> str:
+        """``"warm"``, ``"cold"`` or ``""`` for the most recent prefetch.
+
+        This is a diagnostic signal only; the model-facing band is unchanged
+        whether it arrived from the cache or a fresh recall.
+        """
+        return self._last_recall_mode
 
     def is_available(self) -> bool:
         """Cheap readiness check: configuration only, no directory or network work."""
@@ -203,9 +246,18 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         self._session_id = str(new_session_id or previous)
         if reset:
             self._turn_index = 0
-        with self._warm_lock:
-            self._warm.pop(self._session_id, None)
-            self._warm.pop(previous, None)
+        # A branch starts a new session from a parent; a reset/rewind keeps the
+        # id but invalidates the transcript position. In every case no queued
+        # band may cross the boundary, and an in-flight queue must not repopulate
+        # the old cache after it clears.
+        invalidated = []
+        for session in {previous, self._session_id, str(parent_session_id or "")}:
+            if not session:
+                continue
+            if self._invalidate_warm(session, reason="session_switch"):
+                invalidated.append(session)
+            self._recent_event_ids.pop(session, None)
+        self._last_recall_mode = ""
         self._emit(
             Diagnostic(
                 "adapter.session_switch",
@@ -217,6 +269,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
                     "parent": parent_session_id,
                     "reset": reset,
                     "rewound": rewound,
+                    "warm_invalidated": invalidated,
                 },
             )
         )
@@ -228,29 +281,56 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Consume a warm band or run a bounded cold recall; never inject twice."""
+        self._last_recall_mode = ""
         if not self._engine or _TRIVIAL_PROMPT_RE.match(str(query or "").strip()):
             self._last_recall_status = None
             return ""
         session = session_id or self._session_id
-        warm = self._take_warm(session)
+        excluded = self._recent_event_ids.get(session, ())
+        fingerprint = _cue_fingerprint(query, session, self._prefetch_budget, excluded)
+        warm = self._take_warm(session, fingerprint)
         if warm is not None:
+            self._last_recall_mode = "warm"
             result = warm
             context, count = result.context, len(result.memory_ids)
             self._last_recall_status = _RecallStatus("SHIKO", count) if count else None
             self._record_warm_injection(result, session)
+            self._emit(Diagnostic(
+                "adapter.prefetch_warm",
+                "recall band consumed from the two-phase prefetch cache",
+                Severity.INFO,
+                {"session_id": session, "memory_count": count, "fingerprint": fingerprint},
+            ))
         else:
+            self._last_recall_mode = "cold"
+            started = time.perf_counter()
             try:
                 result = self._engine.recall(
                     query, budget_tokens=self._prefetch_budget,
                     deadline_ms=float(os.environ.get("SHIKO_RECALL_DEADLINE_MS", "1200") or 1200),
+                    filters=self._prefetch_filters(session),
                     session_id=session, turn=self._turn_index, source="hermes",
                 )
             except Exception as exc:
-                self._report("adapter.recall_failed", str(exc), {"session_id": session})
+                self._report(
+                    "adapter.recall_failed", str(exc),
+                    {"session_id": session, "mode": "cold"},
+                )
                 self._last_recall_status = None
                 return ""
             context, count = result.context, len(result.memory_ids)
             self._last_recall_status = _RecallStatus("SHIKO", count) if count else None
+            self._emit(Diagnostic(
+                "adapter.prefetch_cold",
+                "recall band built on the bounded cold path",
+                Severity.INFO,
+                {
+                    "session_id": session, "memory_count": count,
+                    "fingerprint": fingerprint,
+                    "excluded_events": len(excluded),
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+                },
+            ))
         if not context:
             self._last_recall_status = None
             return ""
@@ -260,19 +340,41 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         if not self._engine or _TRIVIAL_PROMPT_RE.match(str(query or "").strip()):
             return
         session = session_id or self._session_id
+        excluded = self._recent_event_ids.get(session, ())
+        fingerprint = _cue_fingerprint(query, session, self._prefetch_budget, excluded)
+        filters = self._prefetch_filters(session)
+        epoch = self._session_epoch(session)
 
         def run() -> None:
             try:
                 result = self._engine.recall(
                     query, budget_tokens=self._prefetch_budget,
                     deadline_ms=float(os.environ.get("SHIKO_RECALL_DEADLINE_MS", "1200") or 1200),
+                    filters=filters,
                     session_id=session, turn=self._turn_index, source="hermes",
                     record_injection=False,
                 )
-            except Exception:
+            except Exception as exc:
+                self._emit(Diagnostic(
+                    "adapter.prefetch_failed",
+                    f"background recall failed: {exc}",
+                    Severity.WARNING,
+                    {"session_id": session},
+                ))
                 return
             with self._warm_lock:
-                self._warm[session] = (time.monotonic(), result)
+                if self._warm_epochs.get(session, 0) != epoch:
+                    self._emit(Diagnostic(
+                        "adapter.prefetch_discarded",
+                        "queued recall discarded after a session boundary",
+                        Severity.INFO,
+                        {"session_id": session, "fingerprint": fingerprint},
+                    ))
+                    return
+                self._warm[session] = _WarmRecall(
+                    created=time.monotonic(), fingerprint=fingerprint,
+                    result=result, epoch=epoch,
+                )
 
         threading.Thread(target=run, name="shiko-prefetch", daemon=True).start()
 
@@ -282,15 +384,53 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
     def system_prompt_block(self) -> str:
         return ""
 
-    def _take_warm(self, session: str):
+    def _prefetch_filters(self, session: str) -> dict[str, Any] | None:
+        excluded = self._recent_event_ids.get(session, ())
+        if not excluded:
+            return None
+        return {"exclude_event_ids": list(excluded)}
+
+    def _session_epoch(self, session: str) -> int:
+        with self._warm_lock:
+            return int(self._warm_epochs.get(session, 0))
+
+    def _invalidate_warm(self, session: str, *, reason: str = "") -> bool:
+        """Drop one session's cache and invalidate any queue still in flight."""
+        with self._warm_lock:
+            self._warm_epochs[session] = int(self._warm_epochs.get(session, 0)) + 1
+            existed = self._warm.pop(session, None) is not None
+        if existed:
+            self._emit(Diagnostic(
+                "adapter.prefetch_invalidated",
+                "queued recall dropped at a session or transcript boundary",
+                Severity.INFO,
+                {"session_id": session, "reason": reason},
+            ))
+        return existed
+
+    def _take_warm(self, session: str, fingerprint: str | None = None):
         with self._warm_lock:
             entry = self._warm.pop(session, None)
         if entry is None:
             return None
-        created, result = entry
-        if time.monotonic() - created > self._prefetch_ttl:
+        age = time.monotonic() - entry.created
+        if age > self._prefetch_ttl:
+            self._emit(Diagnostic(
+                "adapter.prefetch_stale",
+                "queued recall expired before the next turn",
+                Severity.INFO,
+                {"session_id": session, "age_ms": round(age * 1000, 3)},
+            ))
             return None
-        return result
+        if fingerprint is not None and entry.fingerprint != fingerprint:
+            self._emit(Diagnostic(
+                "adapter.prefetch_stale",
+                "queued recall did not match the current cue",
+                Severity.INFO,
+                {"session_id": session, "reason": "fingerprint_mismatch"},
+            ))
+            return None
+        return entry.result
 
     def _record_warm_injection(self, result, session: str) -> None:
         if self._engine is None:
@@ -298,7 +438,8 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         try:
             self._engine.record_injection(
                 session_id=session, turn=self._turn_index, source="hermes-warm",
-                status=result.status.value, sections={"warm": True},
+                status=result.status.value,
+                sections={"warm": True, "prefetch": "warm"},
                 memory_ids=result.memory_ids, external_refs=result.external_refs,
                 token_count=result.tokens_estimated, elapsed_ms=result.elapsed_ms,
                 degraded=result.degraded_layers,
@@ -322,22 +463,30 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         session = session_id or self._session_id
         self._turn_index += 1
         message_count = len(messages) if messages else 0
+        turn_events: list[str] = []
         if user_content:
-            self._capture(
+            captured = self._capture(
                 user_content,
                 actor=self._actor_for_speaker(turn_author),
                 session_id=session,
                 source_kind="hermes.turn.user",
                 metadata={"turn_index": self._turn_index, "role": "user", "message_count": message_count, "platform": self._platform},
             )
+            if captured is not None and captured.event_id:
+                turn_events.append(captured.event_id)
         if assistant_content:
-            self._capture(
+            captured = self._capture(
                 assistant_content,
                 actor=Actor(id=self._owner_id(), kind=ActorKind.OWNER, display_name="assistant"),
                 session_id=session,
                 source_kind="hermes.turn.assistant",
                 metadata={"turn_index": self._turn_index, "role": "assistant", "message_count": message_count, "platform": self._platform},
             )
+            if captured is not None and captured.event_id:
+                turn_events.append(captured.event_id)
+        # The next prefetch belongs to the following turn. It must not retrieve
+        # evidence the host has just put in front of the model.
+        self._recent_event_ids[session] = tuple(turn_events)
         if user_content:
             self.queue_prefetch(user_content, session_id=session)
 
@@ -479,6 +628,9 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         for diagnostic in result.diagnostics:
             if diagnostic.severity is Severity.ERROR:
                 self._last_error = diagnostic
+        # A newly accepted event changes what a queued band would contain. Drop
+        # any in-flight result rather than injecting a pre-capture answer.
+        self._invalidate_warm(session_id or self._session_id, reason="capture")
         return result
 
     def _spool(
