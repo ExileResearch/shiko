@@ -15,6 +15,7 @@ import pytest
 
 from shiko import (
     Actor,
+    Affect,
     ActorKind,
     ClassificationInput,
     Engine,
@@ -489,4 +490,108 @@ def test_associative_recall_pipeline(tmp_path):
     assert [item["memory_id"] for item in direct] == [store["memory_id"]]
     assert "direct" in direct[0]["paths"]
     assert engine.retrieve_candidates("zzzqx qqqzz nonsense") == []
+    engine.close()
+
+
+
+def test_knowledge_base_opt_in(tmp_path):
+    """Phase 4.4 — KB is opt-in, path-configurable and read-only."""
+    kb = tmp_path / "knowledge"
+    kb.mkdir()
+    (kb / "gearbox.md").write_text(
+        "# Gearbox\n\nThe gearbox uses a 3:1 reduction and needs a 6 mm shaft.\n",
+        encoding="utf-8",
+    )
+    root = tmp_path / "kb-engine"
+    engine = open_engine(
+        root, "alpha",
+        config=EngineConfig(embedder="hash", kb_path=kb, pipeline_debounce_ms=0),
+    )
+
+    # Opt-in is explicit; without it the KB contributes nothing.
+    assert engine.recall("gearbox reduction").status is Status.EMPTY
+
+    external = engine.recall(
+        "gearbox reduction", filters={"include_kb": True}, budget_tokens=200,
+    )
+    assert external.status is Status.OK
+    assert external.memory_ids == ()
+    assert "[kb]" in external.context and "3:1 reduction" in external.context
+    assert external.external_refs and external.external_refs[0]["path"].endswith("gearbox.md")
+    assert "kb" in external.recall_path
+    assert any(
+        layer["layer"] == "kb" and layer["status"] == "completed"
+        for layer in external.layer_trace
+    )
+
+    missing = engine.recall(
+        "gearbox", filters={"include_kb": True, "kb_path": tmp_path / "absent"},
+    )
+    assert missing.status is Status.DEGRADED
+    assert any(item.startswith("kb:unavailable") for item in missing.degraded_layers)
+    engine.close()
+
+
+
+def test_optional_recall_layers(tmp_path):
+    """Phase 4.4 — affect, context, prospective, sensory and repair layers."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    _event(engine, "The wrist camera is heavy.", event_id="layers-1", at=at)
+    _event(engine, "The wrist camera needs a brace.", event_id="layers-2", at=at)
+    _event(engine, "Pending wrist camera check.", event_id="layers-3", at=at)
+    _event(engine, "Wrist camera image note.", event_id="layers-4", at=at)
+    _event(engine, "Anti-pattern: do not overtighten the wrist camera.", event_id="layers-5", at=at)
+
+    affect = engine.create_memory(MemoryDraft(
+        kind="semantic", content="The wrist camera feels alarming.",
+        evidence=(EvidenceInput("layers-1"),),
+        affect=Affect(valence=-0.8, arousal=0.7, confidence=0.9, source="attributed"),
+    ))
+    context = _memory(engine, "The wrist camera mount is under load.", "layers-2", at=at)
+    engine.set_context(context["memory_id"], encoding_context="wrist camera mount")
+    prospective = _memory(engine, "Check the wrist camera payload.", "layers-3", at=at)
+    engine.add_intention(
+        "check the wrist camera payload", memory_id=prospective["memory_id"],
+        status="pending", triggers=["payload measurement"],
+    )
+    sensory = _memory(engine, "The wrist camera image is blurred.", "layers-4", at=at)
+    engine.add_sensory(sensory["memory_id"], "vision", description="wrist camera image")
+    repair = engine.create_memory(MemoryDraft(
+        kind="reflection", content="Do not overtighten the wrist camera.",
+        evidence=(EvidenceInput("layers-5"),),
+        classifications=(ClassificationInput("memory_type", "anti_pattern", method="test"),),
+    ))
+
+    assert any(
+        "affective" in item["paths"]
+        for item in engine.retrieve_candidates(
+            "wrist camera", filters={"affect": {"valence": -0.8, "arousal": 0.7, "tolerance": 0.2}},
+        )
+        if item["memory_id"] == affect["memory_id"]
+    )
+    assert any(
+        "contextual" in item["paths"]
+        for item in engine.retrieve_candidates("wrist camera", filters={"context": "wrist camera"})
+        if item["memory_id"] == context["memory_id"]
+    )
+    assert any(
+        "prospective" in item["paths"]
+        for item in engine.retrieve_candidates(
+            "wrist camera", filters={"include_prospective": True},
+        )
+        if item["memory_id"] == prospective["memory_id"]
+    )
+    assert any(
+        "sensory" in item["paths"]
+        for item in engine.retrieve_candidates(
+            "wrist camera", filters={"include_sensory": True},
+        )
+        if item["memory_id"] == sensory["memory_id"]
+    )
+    assert any(
+        "repair" in item["paths"]
+        for item in engine.retrieve_candidates("wrist camera", filters={"mode": "repair"})
+        if item["memory_id"] == repair["memory_id"]
+    )
     engine.close()

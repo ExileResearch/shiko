@@ -22,3 +22,7 @@ config_schema:
     type: str
     default: ""
     description: "Stable owner identity for this deployment. Empty derives one from the host profile."
+  kb_path:
+    type: str
+    default: ""
+    description: "Optional read-only knowledge base path. Empty disables the KB layer; set per deployment (e.g. /mnt/server/kb)."

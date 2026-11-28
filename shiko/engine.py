@@ -70,6 +70,7 @@ from .extraction import (
     validate_candidate,
 )
 from .ingestion import ExtractionStage
+from .knowledge import KnowledgeBase
 from .owner import OwnerManifest, ensure_manifest, slugify_owner
 from .pipeline import IngestionPipeline
 from .queue import complete_by_kind, failed_jobs, is_pending, pending_count
@@ -157,6 +158,7 @@ class EngineConfig:
     pipeline_batch_size: int = 20
     embedder: str | None = None
     embed_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    kb_path: str | Path | None = None
 
 
 def default_root() -> Path:
@@ -1791,6 +1793,102 @@ class Engine:
             }
             trace["association_edges"] = len(seen_edges)
 
+        include_kb = bool(spec.get("include_kb") or spec.get("kb"))
+        kb_path = spec.get("kb_path") or self._config.kb_path or os.environ.get("SHIKO_KB_PATH", "").strip()
+        if include_kb:
+            if not kb_path:
+                layers["kb"] = {"status": "unavailable", "elapsed_ms": 0.0, "candidates": 0,
+                                "error": "no kb_path configured"}
+            elif not Path(str(kb_path)).expanduser().is_dir():
+                layers["kb"] = {"status": "unavailable", "elapsed_ms": 0.0, "candidates": 0,
+                                "error": "kb_path is not a directory", "path": str(kb_path)}
+            else:
+                external = run_layer(
+                    "kb", lambda: KnowledgeBase(str(kb_path)).search(query_text, limit=max(limit, 5)),
+                ) or []
+                trace["external_candidates"] = external
+                layers["kb"]["candidates"] = len(external)
+
+        affect_filter = spec.get("affect")
+        if isinstance(affect_filter, Mapping) and affect_filter:
+            clauses = []
+            params_affect: list[Any] = []
+            for key in ("valence", "arousal", "dominance"):
+                if key in affect_filter:
+                    clauses.append(f"{key} BETWEEN ? AND ?")
+                    value = float(affect_filter[key])
+                    tolerance = float(affect_filter.get("tolerance", 0.35))
+                    params_affect.extend([value - tolerance, value + tolerance])
+            if clauses:
+                def affective_candidates() -> list[str]:
+                    rows = self._store.read(
+                        "SELECT memory_id FROM memory_affect WHERE " + " AND ".join(clauses) + " LIMIT ?",
+                        (*params_affect, max(limit * 3, 10)),
+                    )
+                    return [str(row[0]) for row in rows]
+                before = len(hits)
+                for memory_id in run_layer("affective", affective_candidates) or []:
+                    add(str(memory_id), "affective", 0.6)
+                layers["affective"]["candidates"] = len(hits) - before
+
+        context_filter = str(spec.get("context") or "").strip()
+        if context_filter:
+            like = f"%{context_filter}%"
+            def contextual_candidates() -> list[str]:
+                rows = self._store.read(
+                    "SELECT memory_id FROM memory_context WHERE encoding_context LIKE ? "
+                    "OR goals_json LIKE ? OR tasks_json LIKE ? OR environment LIKE ? LIMIT ?",
+                    (like, like, like, like, max(limit * 3, 10)),
+                )
+                return [str(row[0]) for row in rows]
+            before = len(hits)
+            for memory_id in run_layer("contextual", contextual_candidates) or []:
+                add(str(memory_id), "contextual", 0.55)
+            layers["contextual"]["candidates"] = len(hits) - before
+
+        if spec.get("include_prospective") or spec.get("prospective"):
+            like = f"%{query_text}%"
+            def prospective_candidates() -> list[str]:
+                rows = self._store.read(
+                    "SELECT memory_id FROM memory_intentions WHERE status IN ('pending','active') "
+                    "AND memory_id IS NOT NULL AND (intention LIKE ? OR triggers_json LIKE ?) LIMIT ?",
+                    (like, like, max(limit * 3, 10)),
+                )
+                return [str(row[0]) for row in rows]
+            before = len(hits)
+            for memory_id in run_layer("prospective", prospective_candidates) or []:
+                add(str(memory_id), "prospective", 0.65)
+            layers["prospective"]["candidates"] = len(hits) - before
+
+        if spec.get("include_sensory") or spec.get("sensory"):
+            like = f"%{query_text}%"
+            def sensory_candidates() -> list[str]:
+                rows = self._store.read(
+                    "SELECT memory_id FROM memory_sensory WHERE description LIKE ? LIMIT ?",
+                    (like, max(limit * 3, 10)),
+                )
+                return [str(row[0]) for row in rows]
+            before = len(hits)
+            for memory_id in run_layer("sensory", sensory_candidates) or []:
+                add(str(memory_id), "sensory", 0.55)
+            layers["sensory"]["candidates"] = len(hits) - before
+
+        if spec.get("mode") == "repair" or spec.get("include_repair"):
+            def repair_candidates() -> list[str]:
+                rows = self._store.read(
+                    "SELECT DISTINCT m.memory_id FROM canonical_memories m "
+                    "LEFT JOIN classifications c ON c.memory_id=m.memory_id "
+                    "WHERE m.owner_id=? AND m.status=? AND "
+                    "(m.kind='reflection' OR (c.axis='memory_type' AND c.value IN ('anti_pattern','repair'))) "
+                    "LIMIT ?",
+                    (self.owner_id, status, max(limit * 3, 10)),
+                )
+                return [str(row[0]) for row in rows]
+            before = len(hits)
+            for memory_id in run_layer("repair", repair_candidates) or []:
+                add(str(memory_id), "repair", 0.6)
+            layers["repair"]["candidates"] = len(hits) - before
+
         for disabled in ("archive", "kb", "skills", "affective", "contextual", "prospective", "structural", "repair"):
             layers.setdefault(disabled, {
                 "status": "disabled", "elapsed_ms": 0.0, "candidates": 0,
@@ -1826,7 +1924,8 @@ class Engine:
         weight_defaults = {
             "rrf": 0.55, "activation": 0.10, "utility": 0.10, "recency": 0.10,
             "confidence": 0.10, "association": 0.10, "familiarity": 0.05,
-            "inhibition": 0.10,
+            "storage_strength": 0.05, "reinforcement": 0.05,
+            "novelty": 0.03, "surprise": 0.03, "inhibition": 0.10,
         }
         weights = {**weight_defaults, **dict(spec.get("weights") or {})}
         max_rrf = max((float(entry["score"]) for entry in hits.values()), default=1.0) or 1.0
@@ -1839,7 +1938,8 @@ class Engine:
             relevance = max(0.0, min(1.0, max(entry["raw"].values(), default=0.0)))
             salience = float(entry.get("confidence") or 0.5)
             access = self._store.read_one(
-                "SELECT d.activation, a.utility, a.familiarity, a.inhibition "
+                "SELECT d.activation, a.utility, a.familiarity, a.inhibition, "
+                "d.storage_strength, d.reinforcement "
                 "FROM memory_access a LEFT JOIN memory_dynamics d ON d.memory_id=a.memory_id "
                 "WHERE a.memory_id=?",
                 (entry["memory_id"],),
@@ -1848,6 +1948,14 @@ class Engine:
             utility = float(access[1] or 0.0) if access else 0.0
             familiarity = float(access[2] or 0.0) if access else 0.0
             inhibition = float(access[3] or 0.0) if access else 0.0
+            storage_strength = float(access[4] or 0.0) if access else 0.0
+            reinforcement = float(access[5] or 0.0) if access else 0.0
+            prediction = self._store.read_one(
+                "SELECT novelty, surprise FROM memory_predictions WHERE memory_id=?",
+                (entry["memory_id"],),
+            )
+            novelty = float(prediction[0] or 0.0) if prediction else 0.0
+            surprise = float(prediction[1] or 0.0) if prediction else 0.0
             signals = {
                 "rrf": float(entry["score"]) / max_rrf,
                 "activation": activation,
@@ -1856,6 +1964,10 @@ class Engine:
                 "confidence": float(entry.get("confidence") or 0.5),
                 "association": float(entry.get("association_weight", 0.0)),
                 "familiarity": familiarity,
+                "storage_strength": storage_strength,
+                "reinforcement": reinforcement,
+                "novelty": novelty,
+                "surprise": surprise,
                 "inhibition": inhibition,
             }
             entry["signals"] = signals
@@ -1868,6 +1980,10 @@ class Engine:
                 + weights["confidence"] * signals["confidence"]
                 + weights["association"] * signals["association"]
                 + weights["familiarity"] * familiarity
+                + weights["storage_strength"] * storage_strength
+                + weights["reinforcement"] * reinforcement
+                + weights["novelty"] * novelty
+                + weights["surprise"] * surprise
                 - weights["inhibition"] * inhibition
             )
 
@@ -1884,9 +2000,17 @@ class Engine:
         )
         kept: dict[str, dict[str, Any]] = {}
         candidate_trace: list[dict[str, Any]] = []
+        max_per_kind = int(spec.get("max_per_kind", 0) or 0)
+        kind_counts: dict[str, int] = {}
         for entry in ranked:
             key = re.sub(r"[^a-z0-9]+", " ", entry["content"].lower()).strip()
             dropped = key in kept
+            kind = str(entry.get("kind") or "unknown")
+            if not dropped and max_per_kind > 0 and kind_counts.get(kind, 0) >= max_per_kind:
+                dropped = True
+                drop_reason = "kind_cap"
+            else:
+                drop_reason = "duplicate_content"
             trace_item = {
                 "memory_id": entry["memory_id"], "paths": list(entry["paths"]),
                 "path_ranks": dict(entry["path_ranks"]), "rrf": entry["score"],
@@ -1895,8 +2019,9 @@ class Engine:
                 "evidence_ids": [link["event_id"] for link in (self.get_memory(entry["memory_id"]) or {}).get("evidence", [])],
             }
             if dropped:
-                trace_item["dropped"] = "duplicate_content"
+                trace_item["dropped"] = drop_reason
             else:
+                kind_counts[kind] = kind_counts.get(kind, 0) + 1
                 kept[entry["memory_id"]] = entry
             candidate_trace.append(trace_item)
         trace["candidate_trace"] = candidate_trace
@@ -1924,20 +2049,35 @@ class Engine:
             deadline_ms=deadline_ms, trace=trace,
         )
         matched = int(trace.get("matched_before_cap", len(candidates)))
-        if not candidates:
+        external = list(trace.get("external_candidates") or [])
+        if not candidates and not external:
+            early_trace = tuple(
+                {"layer": name, **dict(info)} for name, info in (trace.get("layers") or {}).items()
+            )
+            early_degraded = [
+                f"{name}:{info.get('status')}"
+                for name, info in (trace.get("layers") or {}).items()
+                if info.get("status") in {"timed_out", "failed", "skipped_deadline", "unavailable"}
+            ]
             diagnostic = Diagnostic(
-                "recall.empty", "no candidate matched the query in the enabled paths",
-                Severity.INFO, {"query_length": len(query or ""), "filters": dict(filters or {})},
+                "recall.degraded" if early_degraded else "recall.empty",
+                "no candidate matched; a requested layer was unavailable"
+                if early_degraded else "no candidate matched the query in the enabled paths",
+                Severity.WARNING if early_degraded else Severity.INFO,
+                {"query_length": len(query or ""), "filters": _json_safe(filters or {}),
+                 "layers": early_degraded},
             )
             self._diagnostics.emit(diagnostic)
             return RecallResult(
-                operation="recall", status=Status.EMPTY, diagnostics=(diagnostic,),
-                budget_tokens=budget_tokens,
+                operation="recall", status=Status.DEGRADED if early_degraded else Status.EMPTY,
+                diagnostics=(diagnostic,), budget_tokens=budget_tokens,
+                layer_trace=early_trace, degraded_layers=tuple(early_degraded),
             )
 
         max_chars = max(20, int(budget_tokens) * 4)
         selected: list[dict[str, Any]] = []
         excluded: list[dict[str, Any]] = []
+        selected_external: list[dict[str, Any]] = []
         chars = 0
         minimum_budget: int | None = None
         for item in candidates:
@@ -1950,6 +2090,13 @@ class Engine:
                 excluded.append(item)
                 continue
             selected.append(item)
+            chars += len(line) + 1
+
+        for item in external:
+            line = f"[kb] {item.get('title', '')}: {item.get('snippet', '')}"
+            if chars + len(line) + 1 > max_chars:
+                break
+            selected_external.append(item)
             chars += len(line) + 1
 
         diagnostics: list[Diagnostic] = []
@@ -1965,7 +2112,7 @@ class Engine:
             degraded.append("semantic")
         for name, info in (trace.get("layers") or {}).items():
             state = info.get("status")
-            if state in {"timed_out", "failed", "skipped_deadline"}:
+            if state in {"timed_out", "failed", "skipped_deadline", "unavailable"}:
                 degraded.append(f"{name}:{state}")
         status = (
             Status.DEGRADED
@@ -1978,6 +2125,8 @@ class Engine:
         baseline_order = tuple(trace.get("baseline_order") or ())
         candidate_trace = tuple(trace.get("candidate_trace") or ())
         selected_paths = sorted({path for item in selected for path in item["paths"]})
+        if selected_external:
+            selected_paths.append("kb")
         excluded_refs = tuple(
             {"memory_id": item["memory_id"], "title": item["content"][:80]}
             for item in excluded[:10]
@@ -1985,13 +2134,18 @@ class Engine:
             {"memory_id": memory_id, "title": ""}
             for memory_id in (trace.get("session_excluded_ids") or [])[:10]
         )
+        external_refs = tuple({
+            "ref": item.get("ref"), "title": item.get("title"), "path": item.get("path"),
+            "snippet": item.get("snippet"), "score": item.get("score"),
+        } for item in selected_external)
         excluded_count = max(len(excluded), matched - len(selected))
         elapsed = (time.perf_counter() - started) * 1000.0
         return RecallResult(
             operation="recall", status=status,
             diagnostics=tuple(diagnostics),
             context="\n".join(
-                f"[{', '.join(item['paths'])}] {item['content']}" for item in selected
+                [f"[{', '.join(item['paths'])}] {item['content']}" for item in selected]
+                + [f"[kb] {item.get('title', '')}: {item.get('snippet', '')}" for item in selected_external]
             ),
             memory_ids=tuple(item["memory_id"] for item in selected),
             elapsed_ms=round(elapsed, 3), budget_tokens=budget_tokens,
@@ -2001,7 +2155,7 @@ class Engine:
             truncated=excluded_count > 0, tokens_estimated=(chars + 3) // 4 if chars else 0,
             recall_path=tuple(selected_paths), degraded_layers=tuple(degraded),
             layer_trace=layer_trace, candidate_trace=candidate_trace,
-            baseline_order=baseline_order,
+            external_refs=external_refs, baseline_order=baseline_order,
         )
 
     def record_outcome(
@@ -2073,6 +2227,20 @@ def _utc_iso() -> str:
 
 def _parse_iso(value: str) -> datetime:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
 
 
 def _optional_time(value: Any) -> datetime | None:
