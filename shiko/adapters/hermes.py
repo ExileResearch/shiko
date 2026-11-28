@@ -241,6 +241,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
                 result = self._engine.recall(
                     query, budget_tokens=self._prefetch_budget,
                     deadline_ms=float(os.environ.get("SHIKO_RECALL_DEADLINE_MS", "1200") or 1200),
+                    session_id=session,
                 )
             except Exception as exc:
                 self._report("adapter.recall_failed", str(exc), {"session_id": session})
@@ -263,6 +264,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
                 result = self._engine.recall(
                     query, budget_tokens=self._prefetch_budget,
                     deadline_ms=float(os.environ.get("SHIKO_RECALL_DEADLINE_MS", "1200") or 1200),
+                    session_id=session,
                 )
             except Exception:
                 return

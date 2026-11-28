@@ -1471,6 +1471,7 @@ class Engine:
     def retrieve_candidates(
         self, query: str, *, limit: int = 20, filters: Mapping[str, Any] | None = None,
         deadline_ms: float | None = None, trace: dict[str, Any] | None = None,
+        session_id: str = "",
     ) -> list[dict[str, Any]]:
         """Return candidate memories from every enabled 4.1 pathway.
 
@@ -1497,14 +1498,55 @@ class Engine:
         now = datetime.now(timezone.utc)
         exclude_event_id = str(spec.get("exclude_event_id") or "")
         query_text = str(query or "").strip()
-        cue_tokens = sorted({
-            token for token in re.findall(r"[a-z0-9_]+", query_text.lower())
-            if len(token) > 2 and token not in {
-                "the", "and", "for", "with", "that", "this", "from", "what", "when",
-                "where", "how", "need", "new", "does", "did", "was", "were", "you",
-                "your", "about", "into", "have", "has", "had", "are", "its", "our",
+
+        def _terms(value: str) -> set[str]:
+            return {
+                token for token in re.findall(r"[a-z0-9_]+", str(value or "").lower())
+                if len(token) > 2 and token not in {
+                    "the", "and", "for", "with", "that", "this", "from", "what", "when",
+                    "where", "how", "need", "new", "does", "did", "was", "were", "you",
+                    "your", "about", "into", "have", "has", "had", "are", "its", "our",
+                    "them", "then", "than", "but", "not", "can", "could", "would",
+                }
             }
-        })
+
+        cue_terms = _terms(query_text)
+        session_intentions: list[tuple[str, str]] = []
+        session_terms: set[str] = set()
+        if session_id:
+            recent = self._store.read(
+                "SELECT content FROM source_events WHERE session_id=? ORDER BY capture_seq DESC LIMIT 6",
+                (session_id,),
+            )
+            for (content,) in recent:
+                session_terms |= _terms(str(content))
+            memory_rows = self._store.read(
+                "SELECT DISTINCT el.memory_id FROM evidence_links el "
+                "JOIN source_events se ON se.event_id=el.event_id WHERE se.session_id=?",
+                (session_id,),
+            )
+            session_memory_ids = [str(row[0]) for row in memory_rows if row[0]]
+            if session_memory_ids:
+                placeholders = ",".join("?" for _ in session_memory_ids)
+                for goals, tasks in self._store.read(
+                    "SELECT goals_json, tasks_json FROM memory_context "
+                    f"WHERE memory_id IN ({placeholders})", tuple(session_memory_ids),
+                ):
+                    for raw in (goals, tasks):
+                        try:
+                            value = json.loads(raw or "[]")
+                        except ValueError:
+                            value = raw
+                        session_terms |= _terms(json.dumps(value))
+                for memory_id, intention in self._store.read(
+                    "SELECT memory_id, intention FROM memory_intentions "
+                    f"WHERE memory_id IN ({placeholders}) AND status IN ('pending','active')",
+                    tuple(session_memory_ids),
+                ):
+                    if memory_id:
+                        session_intentions.append((str(memory_id), str(intention or "")))
+                        session_terms |= _terms(str(intention or ""))
+        cue_tokens = sorted((cue_terms | session_terms))[:48]
         deadline_ms = deadline_ms if deadline_ms is not None else spec.get("deadline_ms")
         deadline_at = (
             time.perf_counter() + max(0.0, float(deadline_ms)) / 1000.0
@@ -1513,6 +1555,7 @@ class Engine:
         )
         trace = trace if trace is not None else {}
         layers: dict[str, dict[str, Any]] = trace.setdefault("layers", {})
+        trace.setdefault("cues", {})["session_tokens"] = sorted(session_terms)[:48]
 
         def run_layer(name: str, fn: Any) -> Any:
             remaining = None if deadline_at is None else deadline_at - time.perf_counter()
@@ -1710,11 +1753,11 @@ class Engine:
             for memory_id in run_layer("temporal", cue_temporal_candidates) or []:
                 add(str(memory_id), "temporal", 0.5)
             layers["temporal"]["candidates"] = len(hits) - before
-            trace["cues"] = {
+            trace["cues"].update({
                 "tokens": cue_tokens,
                 "entities": [match.get("entity_id") for token in cue_tokens
                              for match in resolve_entity(self._store, token).get("matches", [])],
-            }
+            })
 
         if time_start is not None or time_end is not None:
             clauses = ["m.owner_id=?", "m.status=?"]
@@ -1793,6 +1836,19 @@ class Engine:
             }
             trace["association_edges"] = len(seen_edges)
 
+        if spec.get("include_archive"):
+            before = len(hits)
+            events = run_layer(
+                "archive", lambda: self._archive.search(query_text, limit=max(limit, 5)),
+            ) or []
+            for event in events:
+                for (memory_id,) in self._store.read(
+                    "SELECT DISTINCT memory_id FROM evidence_links WHERE event_id=?",
+                    (event.get("event_id"),),
+                ):
+                    add(str(memory_id), "archive", float(event.get("score") or 0.0))
+            layers["archive"]["candidates"] = len(hits) - before
+
         include_kb = bool(spec.get("include_kb") or spec.get("kb"))
         kb_path = spec.get("kb_path") or self._config.kb_path or os.environ.get("SHIKO_KB_PATH", "").strip()
         if include_kb:
@@ -1846,7 +1902,16 @@ class Engine:
                 add(str(memory_id), "contextual", 0.55)
             layers["contextual"]["candidates"] = len(hits) - before
 
-        if spec.get("include_prospective") or spec.get("prospective"):
+        if session_terms and "contextual" not in layers:
+            session_query = " ".join(sorted(session_terms))
+            before = len(hits)
+            for item in run_layer(
+                "contextual", lambda: self.keyword_search(session_query, limit=max(limit * 3, 10)),
+            ) or []:
+                add(str(item["memory_id"]), "contextual", 0.45)
+            layers["contextual"]["candidates"] = len(hits) - before
+
+        if spec.get("include_prospective") or spec.get("prospective") or session_intentions:
             like = f"%{query_text}%"
             def prospective_candidates() -> list[str]:
                 rows = self._store.read(
@@ -1858,6 +1923,8 @@ class Engine:
             before = len(hits)
             for memory_id in run_layer("prospective", prospective_candidates) or []:
                 add(str(memory_id), "prospective", 0.65)
+            for memory_id, _intention in session_intentions:
+                add(memory_id, "prospective", 0.7)
             layers["prospective"]["candidates"] = len(hits) - before
 
         if spec.get("include_sensory") or spec.get("sensory"):
@@ -2039,6 +2106,7 @@ class Engine:
     def recall(
         self, query: str, *, limit: int = 8, budget_tokens: int = 800,
         filters: Mapping[str, Any] | None = None, deadline_ms: float | None = None,
+        session_id: str = "",
     ) -> RecallResult:
         """Fuse candidates and return a bounded, source-labelled envelope."""
         self._ensure_open()
@@ -2046,7 +2114,7 @@ class Engine:
         trace: dict[str, Any] = {}
         candidates = self.retrieve_candidates(
             query, limit=max(limit * 4, 20), filters=filters,
-            deadline_ms=deadline_ms, trace=trace,
+            deadline_ms=deadline_ms, trace=trace, session_id=session_id,
         )
         matched = int(trace.get("matched_before_cap", len(candidates)))
         external = list(trace.get("external_candidates") or [])

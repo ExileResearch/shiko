@@ -595,3 +595,73 @@ def test_optional_recall_layers(tmp_path):
         if item["memory_id"] == repair["memory_id"]
     )
     engine.close()
+
+
+
+def test_session_cues(tmp_path):
+    """Phase 4.4 — recent session context and pending intentions seed recall."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    _event(engine, "The wrist camera payload is still unknown.", event_id="session-cue-1", at=at)
+    payload = _memory(engine, "The wrist payload is 82 g.", "session-cue-1", at=at)
+    _event(engine, "Check the wrist payload before the next run.", event_id="session-cue-2", at=at)
+    intention_memory = _memory(engine, "The wrist payload check is pending.", "session-cue-2", at=at)
+    engine.add_intention(
+        "check the wrist payload", memory_id=intention_memory["memory_id"],
+        status="pending", triggers=["next run"],
+    )
+
+    trace: dict = {}
+    hits = engine.retrieve_candidates(
+        "what about that?", session_id="m4", trace=trace,
+    )
+    by_id = {item["memory_id"]: item for item in hits}
+    assert payload["memory_id"] in by_id
+    assert "contextual" in by_id[payload["memory_id"]]["paths"]
+    assert intention_memory["memory_id"] in by_id
+    assert "prospective" in by_id[intention_memory["memory_id"]]["paths"]
+    assert trace["cues"]["session_tokens"]
+    assert engine.retrieve_candidates("what about that?") == []
+    engine.close()
+
+
+
+def test_archive_opt_in(tmp_path):
+    """Phase 4.4 — the raw archive is an explicit recall layer."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    _event(engine, "The zephyr fixture is the original evidence.", event_id="archive-1", at=at)
+    memory = _memory(engine, "The arm has a fixture.", "archive-1", at=at)
+    assert engine.retrieve_candidates("zephyr") == []
+    hits = engine.retrieve_candidates(
+        "zephyr", filters={"include_archive": True}, trace={},
+    )
+    assert any(item["memory_id"] == memory["memory_id"] and "archive" in item["paths"] for item in hits)
+    engine.close()
+
+
+
+def test_weight_ablation(tmp_path):
+    """Phase 4.4 — a disabled weight changes exactly its own contribution."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    _event(engine, "Shoes at the store.", event_id="weight-1", at=at)
+    _event(engine, "Little feet grow quickly.", event_id="weight-2", at=at)
+    store = _memory(engine, "I saw new shoes at the store.", "weight-1", at=at, confidence=0.9)
+    growth = _memory(engine, "Little feet grow quickly.", "weight-2", at=at, confidence=0.8)
+    engine.add_association(store["memory_id"], growth["memory_id"], relation_type="semantic", weight=0.9)
+
+    base = next(
+        item for item in engine.retrieve_candidates("shoes", filters={"association_hops": 1})
+        if item["memory_id"] == growth["memory_id"]
+    )
+    ablated = next(
+        item for item in engine.retrieve_candidates(
+            "shoes", filters={"association_hops": 1, "weights": {"association": 0}},
+        )
+        if item["memory_id"] == growth["memory_id"]
+    )
+    assert base["signals"]["association"] > 0
+    assert base["final_score"] > ablated["final_score"]
+    assert ablated["signals"]["association"] == base["signals"]["association"]
+    engine.close()

@@ -97,6 +97,44 @@ class Archive:
         )
         return [dict(zip(EVENT_FIELDS, row)) for row in rows]
 
+    def search(self, query: str, *, limit: int = 5, max_lines: int = 5000) -> list[dict[str, Any]]:
+        """Search the human-readable archive for an explicitly opted-in recall layer."""
+        tokens = [token for token in re.findall(r"[a-z0-9_]+", str(query or "").lower()) if len(token) > 2]
+        if not tokens or not self.root.is_dir():
+            return []
+        found: list[dict[str, Any]] = []
+        seen = 0
+        for path in sorted(self.root.glob("*.jsonl")):
+            try:
+                handle = path.open("r", encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            with handle:
+                for line in handle:
+                    if seen >= max_lines:
+                        break
+                    seen += 1
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    content = str(item.get("content") or "")
+                    lowered = content.lower()
+                    hits = sum(lowered.count(token) for token in tokens)
+                    if hits <= 0:
+                        continue
+                    first = min((lowered.find(token) for token in tokens if lowered.find(token) >= 0), default=0)
+                    found.append({
+                        "event_id": item.get("event_id"), "stream": path.stem,
+                        "content": " ".join(content[max(0, first - 80):first + 280].split()),
+                        "score": float(hits),
+                        "path": str(path),
+                    })
+            if seen >= max_lines:
+                break
+        found.sort(key=lambda item: (-item["score"], str(item.get("event_id"))))
+        return found[: max(1, int(limit))]
+
     # -- recovery -----------------------------------------------------------
 
     def recover(self) -> dict[str, Any]:
