@@ -104,7 +104,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         self._warm: dict[str, tuple[float, str, int]] = {}
         self._warm_lock = threading.Lock()
         self._last_recall_status = None
-        self._prefetch_budget = int(os.environ.get("SHIKO_PREFETCH_TOKENS", "800") or 800)
+        self._prefetch_budget = int(os.environ.get("SHIKO_BAND_TOKENS") or os.environ.get("SHIKO_PREFETCH_TOKENS", "1600") or 1600)
         self._prefetch_ttl = float(os.environ.get("SHIKO_PREFETCH_TTL", "30") or 30)
         self._inbox_path: Path | None = None
 

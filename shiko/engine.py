@@ -2155,7 +2155,7 @@ class Engine:
         )[: max(1, int(limit))]
 
     def recall(
-        self, query: str, *, limit: int = 8, budget_tokens: int = 800,
+        self, query: str, *, limit: int = 8, budget_tokens: int = 1600,
         filters: Mapping[str, Any] | None = None, deadline_ms: float | None = None,
         session_id: str = "",
     ) -> RecallResult:
