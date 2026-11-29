@@ -32,7 +32,7 @@ from .errors import StorageError
 from .policy import classify_provenance
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -758,9 +758,38 @@ def _migration_12(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_13(conn: sqlite3.Connection) -> None:
+    """Per-event recall/use audit for memory and association counters."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS access_events (
+            event_id       TEXT PRIMARY KEY,
+            owner_id       TEXT NOT NULL,
+            session_id     TEXT NOT NULL DEFAULT '',
+            turn           INTEGER,
+            memory_id      TEXT,
+            association_id TEXT,
+            signal         TEXT NOT NULL,
+            policy_version TEXT,
+            created_at     TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS access_events_memory ON access_events (memory_id, created_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS access_events_association ON access_events (association_id, created_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS access_events_session ON access_events (session_id, created_at)"
+    )
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
     _migration_7, _migration_8, _migration_9, _migration_10, _migration_11, _migration_12,
+    _migration_13,
 )
 
 

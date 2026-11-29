@@ -465,6 +465,9 @@ def record_access(
     failed: bool = False,
     feedback: str | None = None,
     at: datetime | None = None,
+    session_id: str = "",
+    turn: int | None = None,
+    policy_version: str | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
     _require_memory(store, memory_id)
@@ -473,6 +476,15 @@ def record_access(
         used=used, successful=successful, failed=failed, feedback=feedback,
     )
     updates = {key: value for key, value in fields.items() if key in ACCESS_FIELDS}
+    if (successful or failed) and "utility" not in updates:
+        current = get_access(store, memory_id)
+        utility = float(current.get("utility") or 0.0) if current else 0.0
+        if successful and not failed:
+            utility = min(1.0, utility + 0.1 * (1.0 - utility))
+        elif failed and not successful:
+            utility = max(0.0, utility - 0.1 * max(0.1, utility))
+        updates["utility"] = utility
+    signals = _access_signals(recalled, injected, used, successful, failed, feedback)
     with store.transaction() as conn:
         conn.execute(
             "INSERT INTO memory_access (memory_id, updated_at) VALUES (?, ?) "
@@ -514,6 +526,11 @@ def record_access(
                 f"UPDATE memory_access SET {assignments}, updated_at=? WHERE memory_id=?",
                 (*params, moment, memory_id),
             )
+        _append_access_events(
+            conn, store.owner_id, moment, session_id=session_id, turn=turn,
+            memory_id=memory_id, association_id=None, signals=signals,
+            policy_version=policy_version,
+        )
     return get_access(store, memory_id) or {}
 
 
@@ -528,6 +545,9 @@ def record_association_access(
     failed: bool = False,
     feedback: str | None = None,
     at: datetime | None = None,
+    session_id: str = "",
+    turn: int | None = None,
+    policy_version: str | None = None,
 ) -> dict[str, Any]:
     """Record access to an edge without treating traversal as evidence."""
     if store.read_one("SELECT 1 FROM associations WHERE association_id=?", (association_id,)) is None:
@@ -536,6 +556,16 @@ def record_association_access(
     used, successful, failed, feedback = _feedback_flags(
         used=used, successful=successful, failed=failed, feedback=feedback,
     )
+    signals = _access_signals(retrieved, injected, used, successful, failed, feedback)
+    utility_update = None
+    if successful or failed:
+        current_edge = get_association(store, association_id) or {}
+        utility = float(current_edge.get("utility") or 0.0)
+        if successful and not failed:
+            utility = min(1.0, utility + 0.1 * (1.0 - utility))
+        elif failed and not successful:
+            utility = max(0.0, utility - 0.1 * max(0.1, utility))
+        utility_update = utility
     with store.transaction() as conn:
         conn.execute(
             """
@@ -551,6 +581,7 @@ def record_association_access(
                 last_injected = CASE WHEN ? THEN ? ELSE last_injected END,
                 last_used = CASE WHEN ? THEN ? ELSE last_used END,
                 last_feedback = COALESCE(?, last_feedback),
+                utility = COALESCE(?, utility),
                 updated_at = ?
             WHERE association_id = ?
             """,
@@ -560,10 +591,81 @@ def record_association_access(
                 1 if (successful or failed) else 0,
                 1 if feedback == "unknown" else 0,
                 1 if retrieved else 0, moment, 1 if injected else 0, moment,
-                1 if used else 0, moment, feedback, moment, association_id,
+                1 if used else 0, moment, feedback, utility_update, moment, association_id,
             ),
         )
+        _append_access_events(
+            conn, store.owner_id, moment, session_id=session_id, turn=turn,
+            memory_id=None, association_id=association_id, signals=signals,
+            policy_version=policy_version,
+        )
     return get_association(store, association_id) or {}
+
+
+def access_events(
+    store: Store, *, memory_id: str | None = None, association_id: str | None = None,
+    session_id: str | None = None, limit: int = 200,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if memory_id is not None:
+        clauses.append("memory_id=?")
+        params.append(memory_id)
+    if association_id is not None:
+        clauses.append("association_id=?")
+        params.append(association_id)
+    if session_id is not None:
+        clauses.append("session_id=?")
+        params.append(session_id)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(int(limit))
+    rows = store.read(
+        "SELECT event_id, session_id, turn, memory_id, association_id, signal, "
+        "policy_version, created_at FROM access_events "
+        f"{where} ORDER BY created_at, event_id LIMIT ?",
+        tuple(params),
+    )
+    return [
+        {"event_id": row[0], "session_id": row[1], "turn": row[2],
+         "memory_id": row[3], "association_id": row[4], "signal": row[5],
+         "policy_version": row[6], "created_at": row[7]}
+        for row in rows
+    ]
+
+
+def _access_signals(
+    recalled: bool, injected: bool, used: bool, successful: bool, failed: bool,
+    feedback: str | None,
+) -> list[str]:
+    signals: list[str] = []
+    if recalled:
+        signals.append("retrieved")
+    if injected:
+        signals.append("injected")
+    if used:
+        signals.append("used")
+    if successful:
+        signals.append("successful")
+    if failed:
+        signals.append("failed")
+    if feedback == "unknown":
+        signals.append("unknown_feedback")
+    return signals
+
+
+def _append_access_events(
+    conn: Any, owner_id: str, moment: str, *, session_id: str, turn: int | None,
+    memory_id: str | None, association_id: str | None, signals: list[str],
+    policy_version: str | None,
+) -> None:
+    for signal in signals:
+        conn.execute(
+            "INSERT INTO access_events "
+            "(event_id, owner_id, session_id, turn, memory_id, association_id, signal, "
+            "policy_version, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (new_id("aev"), owner_id, str(session_id or ""), turn, memory_id,
+             association_id, signal, policy_version, moment),
+        )
 
 
 def _feedback_flags(

@@ -13,6 +13,7 @@ from pathlib import Path
 from shiko import (
     Actor,
     ActorKind,
+    Affect,
     Engine,
     EngineConfig,
     EvidenceInput,
@@ -388,4 +389,102 @@ def test_graph_traversal_and_competition(tmp_path):
     # negative edge is considered.
     direct = engine.retrieve_candidates(memories["competitor"]["memory_id"])
     assert [item["memory_id"] for item in direct] == [memories["competitor"]["memory_id"]]
+    engine.close()
+
+
+def test_recall_dependent_modulation_and_utility(tmp_path):
+    """Phase 5.4 — injected/used/outcome signals and utility vs frequency."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc)
+
+    _event(engine, "camera alpha is heavy", event_id="m54-a", at=at)
+    _event(engine, "camera beta is heavy", event_id="m54-b", at=at)
+    used = engine.create_memory(MemoryDraft(
+        kind="semantic", content="camera alpha is heavy",
+        evidence=(EvidenceInput("m54-a"),), event_time=at, confidence=0.9,
+        affect=Affect(valence=-0.4, arousal=0.7, confidence=0.8, source="attributed"),
+    ))
+    unused = _memory(engine, "camera beta is heavy", "m54-b", at=at, confidence=0.9)
+    engine.set_context(
+        used["memory_id"], encoding_context="bench", goals=["measure the camera"],
+    )
+
+    # A retrieval/injection records counters and an audit event, not evidence.
+    before_confidence = engine.get_memory(used["memory_id"])["confidence"]
+    evidence_before = len(engine.get_memory(used["memory_id"])["evidence"])
+    recalled = engine.recall("camera alpha", session_id="m5", turn=7, budget_tokens=500)
+    assert used["memory_id"] in recalled.memory_ids
+    assert recalled.recall_signal["memories"]
+    signal_item = recalled.recall_signal["memories"][0]
+    assert signal_item["memory_id"] == used["memory_id"]
+    assert signal_item["source"] == "recalled_material"
+    assert signal_item["affect"]["valence"] == -0.4
+    assert signal_item["encoding_context"] == "bench"
+    access = engine.get_memory_access(used["memory_id"])
+    assert access["retrieval_count"] >= 1 and access["injection_count"] >= 1
+    assert access["utilization_count"] == 0
+    assert access["utility"] is None
+    assert len(engine.get_memory(used["memory_id"])["evidence"]) == evidence_before
+    assert engine.get_memory(used["memory_id"])["confidence"] == before_confidence
+    event_signals = {item["signal"] for item in engine.access_events(memory_id=used["memory_id"])}
+    assert {"retrieved", "injected"} <= event_signals
+    assert all(item["turn"] == 7 for item in engine.access_events(memory_id=used["memory_id"]))
+    assert all(
+        item["policy_version"] == "m5.utility.1"
+        for item in engine.access_events(memory_id=used["memory_id"])
+    )
+
+    # Use and successful outcome raise utility; the unused memory does not.
+    engine.record_memory_access(used["memory_id"], used=True, at=at, session_id="m5", turn=8)
+    engine.record_memory_access(unused["memory_id"], used=False, at=at, session_id="m5", turn=8)
+    engine.record_outcome(
+        used["memory_id"], signal="success", session_id="m5", turn=9,
+        policy_version="m5.utility.1",
+    )
+    used_access = engine.get_memory_access(used["memory_id"])
+    unused_access = engine.get_memory_access(unused["memory_id"])
+    assert used_access["utility"] > 0
+    assert unused_access["utility"] is None
+    assert used_access["successful_use_count"] == 1
+    assert unused_access["successful_use_count"] == 0
+
+    comparison = engine.compare_reinforcement([used["memory_id"], unused["memory_id"]])
+    assert comparison[0]["utility_weighted"] > 0
+    assert comparison[0]["divergence"] != comparison[1]["divergence"]
+
+    # An unobserved use is explicit unknown feedback, not a fabricated success.
+    unknown = engine.record_outcome(unused["memory_id"], signal="used", session_id="m5")
+    assert unknown.feedback == "unknown"
+    assert engine.get_memory_access(unused["memory_id"])["unknown_feedback_count"] == 1
+
+    # Failed recall increments the failure counter and creates an audit event.
+    before_failed = engine.get_memory_access(unused["memory_id"])["failed_recall_count"]
+    failed = engine.record_recall_failure(unused["memory_id"], session_id="m5", turn=10)
+    assert failed["failed_recall_count"] == before_failed + 1
+    assert "failed" in {
+        item["signal"] for item in engine.access_events(memory_id=unused["memory_id"])
+    }
+
+    # Edge access is recorded separately and survives reopen.
+    edge = engine.add_association(
+        used["memory_id"], unused["memory_id"],
+        relation_type="semantic", weight=0.6, confidence=0.8,
+    )
+    engine.record_association_access(
+        edge["association_id"], retrieved=True, injected=True,
+        used=True, successful=True, session_id="m5", turn=11,
+    )
+    edge_events = engine.access_events(association_id=edge["association_id"])
+    assert {"retrieved", "injected", "used", "successful"} <= {item["signal"] for item in edge_events}
+    edge_access = engine.get_association(edge["association_id"])
+    assert edge_access["retrieval_count"] == 1 and edge_access["successful_use_count"] == 1
+
+    engine.close()
+    engine = _engine(tmp_path)
+    reopened = engine.get_memory_access(used["memory_id"])
+    assert reopened["successful_use_count"] == used_access["successful_use_count"]
+    assert reopened["utility"] == used_access["utility"]
+    assert reopened["last_used"] is not None
+    assert engine.get_association(edge["association_id"])["successful_use_count"] == 1
+    assert engine.access_events(memory_id=used["memory_id"])
     engine.close()

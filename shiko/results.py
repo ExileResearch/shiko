@@ -209,6 +209,7 @@ class RecallResult(Result):
     external_refs: tuple[dict[str, Any], ...] = ()
     baseline_order: tuple[str, ...] = ()
     injection_id: str | None = None
+    recall_signal: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
     def unavailable(cls, *, reason: str, code: str = "recall.unavailable") -> "RecallResult":
@@ -239,6 +240,7 @@ class RecallResult(Result):
             "external_refs": [dict(item) for item in self.external_refs],
             "baseline_order": list(self.baseline_order),
             "injection_id": self.injection_id,
+            "recall_signal": dict(self.recall_signal),
         }
 
 

@@ -138,6 +138,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         self._recent_event_ids: dict[str, tuple[str, ...]] = {}
         self._last_recall_mode = ""
         self._last_recall_status = None
+        self._last_recall_signal: dict[str, Any] = {}
         self._prefetch_budget = int(os.environ.get("SHIKO_BAND_TOKENS") or os.environ.get("SHIKO_PREFETCH_TOKENS", "1600") or 1600)
         self._prefetch_ttl = float(os.environ.get("SHIKO_PREFETCH_TTL", "30") or 30)
         self._inbox_path: Path | None = None
@@ -168,6 +169,11 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
         whether it arrived from the cache or a fresh recall.
         """
         return self._last_recall_mode
+
+    @property
+    def last_recall_signal(self) -> dict[str, Any]:
+        """Structured recalled affect/state; never evidence for the current turn."""
+        return dict(self._last_recall_signal)
 
     def is_available(self) -> bool:
         """Cheap readiness check: configuration only, no directory or network work."""
@@ -282,6 +288,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Consume a warm band or run a bounded cold recall; never inject twice."""
         self._last_recall_mode = ""
+        self._last_recall_signal = {}
         if not self._engine or _TRIVIAL_PROMPT_RE.match(str(query or "").strip()):
             self._last_recall_status = None
             return ""
@@ -294,6 +301,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
             result = warm
             context, count = result.context, len(result.memory_ids)
             self._last_recall_status = _RecallStatus("SHIKO", count) if count else None
+            self._last_recall_signal = dict(getattr(result, "recall_signal", {}) or {})
             self._record_warm_injection(result, session)
             self._emit(Diagnostic(
                 "adapter.prefetch_warm",
@@ -320,6 +328,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
                 return ""
             context, count = result.context, len(result.memory_ids)
             self._last_recall_status = _RecallStatus("SHIKO", count) if count else None
+            self._last_recall_signal = dict(getattr(result, "recall_signal", {}) or {})
             self._emit(Diagnostic(
                 "adapter.prefetch_cold",
                 "recall band built on the bounded cold path",
@@ -449,6 +458,7 @@ class ShikoProvider(_MemoryProviderBase):  # type: ignore[misc, valid-type]
                     "excluded_by_budget": result.excluded_by_budget,
                     "recall_path": list(result.recall_path),
                 },
+                count_access=True, policy_version="m5.utility.1",
             )
         except Exception:
             pass

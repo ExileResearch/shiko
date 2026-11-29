@@ -124,6 +124,7 @@ from .properties import (
     add_intention as add_intention_record,
     add_sensory as add_sensory_record,
     associations_for as associations_for_record,
+    access_events as access_events_record,
     effective_association as effective_association_record,
     get_access as get_access_record,
     get_association as get_association_record,
@@ -1441,6 +1442,10 @@ class Engine:
         self._ensure_open()
         return update_association_record(self._store, association_id, **fields)
 
+    def get_association(self, association_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return get_association_record(self._store, association_id)
+
     def associations_for(self, memory_id: str, *, direction: str = "both") -> list[dict[str, Any]]:
         self._ensure_open()
         return associations_for_record(self._store, memory_id, direction=direction)
@@ -1477,6 +1482,58 @@ class Engine:
     def get_memory_access(self, memory_id: str) -> dict[str, Any] | None:
         self._ensure_open()
         return get_access_record(self._store, memory_id)
+
+    def access_events(
+        self, *, memory_id: str | None = None, association_id: str | None = None,
+        session_id: str | None = None, limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return access_events_record(
+            self._store, memory_id=memory_id, association_id=association_id,
+            session_id=session_id, limit=limit,
+        )
+
+    def record_recall_failure(
+        self, memory_id: str, *, session_id: str = "", turn: int | None = None,
+        policy_version: str = "m5.utility.1", at: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Increment the failed-recall counter without touching factual confidence."""
+        self._ensure_open()
+        return record_access_record(
+            self._store, memory_id, failed=True, feedback="failure", at=at,
+            session_id=session_id, turn=turn, policy_version=policy_version,
+        )
+
+    def reinforcement_comparison(self, memory_id: str) -> dict[str, Any]:
+        """Compare frequency- and utility-weighted reinforcement for one memory."""
+        self._ensure_open()
+        access = get_access_record(self._store, memory_id)
+        if access is None:
+            return {
+                "memory_id": memory_id, "frequency_weighted": 0.0,
+                "utility_weighted": 0.0, "divergence": 0.0,
+                "counters": None,
+            }
+        exposures = int(access.get("retrieval_count") or 0) + int(access.get("injection_count") or 0)
+        use_signals = (
+            int(access.get("utilization_count") or 0)
+            + int(access.get("successful_use_count") or 0)
+            + int(access.get("failed_recall_count") or 0)
+        )
+        frequency = use_signals / max(1, exposures)
+        utility = access.get("utility")
+        utility_value = float(utility) if utility is not None else 0.0
+        return {
+            "memory_id": memory_id,
+            "frequency_weighted": max(0.0, min(1.0, frequency)),
+            "utility_weighted": max(0.0, min(1.0, utility_value)),
+            "divergence": utility_value - frequency,
+            "counters": access,
+        }
+
+    def compare_reinforcement(self, memory_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Compare both policies over the same exposure set."""
+        return [self.reinforcement_comparison(memory_id) for memory_id in memory_ids]
 
     def add_sensory(
         self, memory_id: str, modality: str, *, ref_id: str = "",
@@ -1934,6 +1991,7 @@ class Engine:
         memory_ids: Sequence[str] = (), external_refs: Sequence[Mapping[str, Any]] = (),
         token_count: int = 0, elapsed_ms: float | None = None,
         degraded: Sequence[str] = (), envelope: Mapping[str, Any] | None = None,
+        count_access: bool = False, policy_version: str = "m5.utility.1",
     ) -> str | None:
         """Persist one recall-band injection for audit and diagnostics."""
         self._ensure_open()
@@ -1962,6 +2020,18 @@ class Engine:
                 Severity.WARNING, {"session_id": session_id},
             ))
             return None
+        if count_access:
+            for memory_id in memory_ids:
+                try:
+                    record_access_record(
+                        self._store, str(memory_id), recalled=True, injected=True,
+                        session_id=session_id, turn=turn, policy_version=policy_version,
+                    )
+                except Exception as exc:
+                    self._diagnostics.emit(Diagnostic(
+                        "recall.access_record_failed", f"could not record recall access: {exc}",
+                        Severity.WARNING, {"session_id": session_id, "memory_id": memory_id},
+                    ))
         return injection_id
 
     def injection_log(self, *, session_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -2854,13 +2924,32 @@ class Engine:
             "recall_path": selected_paths, "degraded_layers": degraded,
         }
         elapsed = (time.perf_counter() - started) * 1000.0
+        recall_signal: dict[str, Any] = {
+            "session_id": session_id, "turn": turn,
+            "memories": [],
+        }
+        for item in selected:
+            memory = self.get_memory(str(item["memory_id"])) or {}
+            memory_context = memory.get("context") or {}
+            recall_signal["memories"].append({
+                "memory_id": item["memory_id"],
+                "affect": memory.get("affect"),
+                "encoding_context": memory_context.get("encoding_context"),
+                "state": memory_context.get("state"),
+                "goals": memory_context.get("goals"),
+                "session_activation": self.get_session_activation(
+                    str(item["memory_id"]), session_id=session_id,
+                ) if session_id else None,
+                "source": "recalled_material",
+            })
         injection_id = None
         if record_injection and session_id:
             injection_id = self.record_injection(
                 session_id=session_id, turn=turn, source=source, status=status.value,
                 sections=sections, memory_ids=[item["memory_id"] for item in selected],
                 external_refs=external_refs, token_count=token_count, elapsed_ms=round(elapsed, 3),
-                degraded=degraded, envelope=envelope,
+                degraded=degraded, envelope=envelope, count_access=True,
+                policy_version="m5.utility.1",
             )
         return RecallResult(
             operation="recall", status=status,
@@ -2874,12 +2963,13 @@ class Engine:
             recall_path=tuple(selected_paths), degraded_layers=tuple(degraded),
             layer_trace=layer_trace, candidate_trace=candidate_trace,
             external_refs=external_refs, baseline_order=baseline_order,
-            injection_id=injection_id,
+            injection_id=injection_id, recall_signal=recall_signal,
         )
 
     def record_outcome(
         self, memory_id: str, *, signal: str, value: float | None = None,
         note: str = "", at: datetime | None = None, session_id: str = "",
+        turn: int | None = None, policy_version: str = "m5.utility.1",
     ) -> OutcomeResult:
         """Record an observed exposure, use or outcome without inventing evidence."""
         self._ensure_open()
@@ -2923,9 +3013,10 @@ class Engine:
         access = self.record_memory_access(
             memory_id, recalled=recalled, injected=injected, used=used,
             successful=successful, failed=failed, feedback=feedback, at=at,
+            session_id=session_id, turn=turn, policy_version=policy_version,
         )
         self.record_memory_event(
-            memory_id, "outcome", at=at, policy_version="m5.policy.1",
+            memory_id, "outcome", at=at, policy_version=policy_version,
             detail={"signal": name, "value": value, "note": note, "session_id": session_id},
         )
         return OutcomeResult(
