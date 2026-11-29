@@ -488,3 +488,87 @@ def test_recall_dependent_modulation_and_utility(tmp_path):
     assert engine.get_association(edge["association_id"])["successful_use_count"] == 1
     assert engine.access_events(memory_id=used["memory_id"])
     engine.close()
+
+
+def test_structural_support_and_refutation(tmp_path):
+    """Phase 5.5 — structural grades separate extraction confidence from support."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
+    names = {
+        "well_source": "well source alpha",
+        "well_target": "well target beta",
+        "shared": "shared context gamma",
+        "middle": "middle path delta",
+        "spurious_source": "spurious source epsilon",
+        "spurious_target": "gizmo target zeta",
+        "spurious_peer": "spurious peer eta",
+        "spurious_other": "spurious other theta",
+        "spurious_neutral": "neutral note omega",
+        "ambiguous_source": "ambiguous source iota",
+        "ambiguous_target": "ambiguous target kappa",
+        "direct": "direct statement lambda",
+    }
+    memories: dict[str, dict] = {}
+    for key, content in names.items():
+        event_id = f"g55-{key}"
+        _event(engine, content, event_id=event_id, at=at)
+        memories[key] = _memory(engine, content, event_id, at=at, confidence=0.9)
+
+    def edge(source: str, target: str, relation: str, weight: float, confidence: float = 0.9):
+        return engine.add_association(
+            memories[source]["memory_id"], memories[target]["memory_id"],
+            relation_type=relation, weight=weight, confidence=confidence,
+        )
+
+    well = edge("well_source", "well_target", "causal", 0.8)
+    edge("well_source", "shared", "semantic", 0.5)
+    edge("well_target", "shared", "semantic", 0.5)
+    edge("well_source", "middle", "semantic", 0.5)
+    edge("middle", "well_target", "semantic", 0.5)
+
+    spurious = edge("spurious_source", "spurious_target", "causal", 0.05)
+    edge("spurious_source", "spurious_peer", "semantic", 0.9)
+    edge("spurious_target", "spurious_neutral", "semantic", 0.1)
+    ambiguous = edge("ambiguous_source", "ambiguous_target", "causal", 0.5)
+
+    well_before = engine.get_memory(memories["well_target"]["memory_id"])
+    grades = {item["association_id"]: item for item in engine.grade_associations()}
+    assert grades[well["association_id"]]["support_grade"] in {"A", "B"}
+    assert grades[spurious["association_id"]]["support_grade"] == "F"
+    assert grades[ambiguous["association_id"]]["support_grade"] == "inconclusive"
+    assert grades[well["association_id"]]["support_detail"]["tests"]["neighbour_overlap"]["shared"]
+    assert grades[well["association_id"]]["support_detail"]["tests"]["path_redundancy"]["alternative_paths"] >= 1
+    assert grades[well["association_id"]]["support_detail"]["generation"]
+
+    well_after = engine.get_memory(memories["well_target"]["memory_id"])
+    assert well_after["confidence"] == well_before["confidence"]
+    assert len(well_after["evidence"]) == len(well_before["evidence"])
+    assert "support_grade" not in {item.code for item in engine.diagnostics.recent()}
+    assert any(
+        item.code == "support.grade_disagreement"
+        for item in engine.diagnostics.recent()
+    )
+
+    # Rebuilding the graph and regrading is deterministic and preserves the grade.
+    first = engine.get_association(well["association_id"])["support_grade"]
+    second = {item["association_id"]: item for item in engine.grade_associations(seed=7)}
+    assert second[well["association_id"]]["support_grade"] == first
+    assert second[spurious["association_id"]]["support_grade"] == "F"
+
+    default_hits = engine.retrieve_candidates("spurious source", limit=20)
+    filtered = engine.retrieve_candidates(
+        "spurious source", limit=20, filters={"min_support_grade": "B"},
+    )
+    default_ids = {item["memory_id"] for item in default_hits}
+    filtered_ids = {item["memory_id"] for item in filtered}
+    assert memories["spurious_target"]["memory_id"] in default_ids
+    assert memories["spurious_target"]["memory_id"] not in filtered_ids
+    direct = engine.retrieve_candidates(
+        memories["direct"]["memory_id"], filters={"min_support_grade": "B"},
+    )
+    assert memories["direct"]["memory_id"] in {item["memory_id"] for item in direct}
+
+    # A low grade never changes endpoint confidence or evidence.
+    assert engine.get_memory(memories["spurious_target"]["memory_id"])["confidence"] == 0.9
+    assert engine.get_memory(memories["spurious_target"]["memory_id"])["evidence"]
+    engine.close()

@@ -88,6 +88,12 @@ from .policy import (
     similarity,
 )
 from .queue import complete_by_kind, failed_jobs, is_pending, pending_count
+from .support import (
+    GRADE_RANK,
+    grade_association as grade_association_support,
+    support_factor,
+    support_rank,
+)
 from .dynamics import bounded_reinforcement, hebbian_delta
 from .records import (
     Affect,
@@ -1862,6 +1868,91 @@ class Engine:
         self._ensure_open()
         return effective_association_record(self._store, association_id, at=at)
 
+    def grade_association(
+        self, association_id: str, *, seed: int = 7, max_depth: int = 2,
+    ) -> dict[str, Any]:
+        """Grade one derived causal/contrastive edge without changing its endpoints."""
+        self._ensure_open()
+        association = self.get_association(association_id)
+        if association is None:
+            raise RecordError("support references an unknown association", detail={"association_id": association_id})
+        graph, _rebuilt = self._association_graph()
+        generation = f"{self._graph_signature or ()}"
+        detail = grade_association_support(
+            association, graph, generation=generation, seed=seed, max_depth=max_depth,
+        )
+        updated = self.update_association(
+            association_id, support_grade=detail["grade"],
+            support_detail=detail, support_graded_at=_utc_iso(),
+        )
+        if (
+            float(association.get("confidence") or 0.0) >= 0.75
+            and support_rank(detail["grade"]) <= support_rank("C")
+        ):
+            self._diagnostics.emit(Diagnostic(
+                "support.grade_disagreement",
+                "high extraction confidence but weak structural support",
+                Severity.INFO,
+                {
+                    "association_id": association_id,
+                    "confidence": association.get("confidence"),
+                    "support_grade": detail["grade"],
+                    "tests": detail.get("tests", {}),
+                },
+            ))
+        return updated
+
+    def grade_associations(
+        self, *, seed: int = 7, max_depth: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Grade all causal/contrastive edges against one deterministic graph snapshot."""
+        self._ensure_open()
+        graph, _rebuilt = self._association_graph()
+        generation = f"{self._graph_signature or ()}"
+        associations = [
+            item for item in self._all_associations()
+            if item.get("relation_type") in {
+                "causal", "causes", "caused_by", "contrast", "competes",
+                "competition", "contradicts", "inhibits", "prevents",
+                "prevented", "blocked_by",
+            }
+        ]
+        graded: list[dict[str, Any]] = []
+        for association in associations:
+            detail = grade_association_support(
+                association, graph, generation=generation, seed=seed, max_depth=max_depth,
+            )
+            updated = self.update_association(
+                str(association["association_id"]), support_grade=detail["grade"],
+                support_detail=detail, support_graded_at=_utc_iso(),
+            )
+            if (
+                float(association.get("confidence") or 0.0) >= 0.75
+                and support_rank(detail["grade"]) <= support_rank("C")
+            ):
+                self._diagnostics.emit(Diagnostic(
+                    "support.grade_disagreement",
+                    "high extraction confidence but weak structural support",
+                    Severity.INFO,
+                    {
+                        "association_id": association["association_id"],
+                        "confidence": association.get("confidence"),
+                        "support_grade": detail["grade"],
+                        "tests": detail.get("tests", {}),
+                    },
+                ))
+            graded.append(updated)
+        return graded
+
+    def _all_associations(self) -> list[dict[str, Any]]:
+        rows = self._store.read(
+            "SELECT association_id FROM associations ORDER BY association_id"
+        )
+        return [
+            item for row in rows
+            if (item := self.get_association(str(row[0]))) is not None
+        ]
+
     def record_association_access(
         self, association_id: str, **fields: Any,
     ) -> dict[str, Any]:
@@ -2526,6 +2617,9 @@ class Engine:
             hub_fanout = max(1, int(spec.get("association_hub_fanout", 2) or 2))
             min_weight = float(spec.get("association_min_weight", 0.05) or 0.05)
             hop_decay = float(spec.get("association_hop_decay", 0.5) or 0.5)
+            min_support = spec.get("min_support_grade")
+            support_weight = max(0.0, min(1.0, float(spec.get("support_weight", 1.0) or 1.0)))
+            support_filtered = 0
             current = sorted(hits, key=lambda item: -hits[item]["score"])[:seed_limit]
             graph, rebuilt = self._association_graph()
             seed_miss = any(not graph.has_node(node) for node in current)
@@ -2550,10 +2644,19 @@ class Engine:
                         seen_edges.add(edge.association_id)
                         if abs(edge.weight) < min_weight:
                             continue
+                        if (
+                            min_support
+                            and edge.support_grade is not None
+                            and support_rank(edge.support_grade) < support_rank(str(min_support))
+                        ):
+                            support_filtered += 1
+                            continue
                         neighbor = edge.other(node)
                         if neighbor == node or not edge.accepts(node):
                             continue
                         effect = edge.effect * (hop_decay ** _hop)
+                        factor = 1.0 - support_weight + support_weight * support_factor(edge.support_grade)
+                        effect *= factor
                         already_hit = neighbor in hits
                         if effect < 0 and not already_hit:
                             association_stats["negative_skipped"] += 1
@@ -2578,6 +2681,8 @@ class Engine:
                             "inhibitory": edge.inhibitory,
                             "directed": edge.directed,
                             "hop": _hop + 1,
+                            "support_grade": edge.support_grade,
+                            "support_factor": factor,
                             "evidence_ids": list(edge.evidence_ids),
                         })
                         if edge.relation_type in {"competes", "competition", "contrast"}:
@@ -2585,11 +2690,13 @@ class Engine:
                                 competition_pairs.append((edge.source_id, edge.target_id, abs(edge.weight)))
                 current = next_nodes[:seed_limit]
             association_stats["expanded"] = expanded
+            association_stats["support_filtered"] = support_filtered
             layers["association"] = {
                 "status": "completed", "elapsed_ms": 0.0,
                 "candidates": expanded,
                 "hub_cap": hub_cap, "hub_suppressed": association_stats["hub_suppressed"],
                 "negative_skipped": association_stats["negative_skipped"],
+                "support_filtered": support_filtered,
             }
             trace["association_edges"] = len(seen_edges)
             trace["association_stats"] = association_stats

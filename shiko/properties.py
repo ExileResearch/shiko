@@ -95,6 +95,9 @@ ASSOCIATION_FIELDS = {
     "last_injected": "last_injected",
     "last_used": "last_used",
     "last_feedback": "last_feedback",
+    "support_grade": "support_grade",
+    "support_detail": "support_detail_json",
+    "support_graded_at": "support_graded_at",
 }
 ACCESS_FIELDS = {
     "utility": "utility",
@@ -302,6 +305,7 @@ def get_association(store: Store, association_id: str) -> dict[str, Any] | None:
         "traversal_count, last_traversed, last_reinforced, retrieval_count, injection_count, "
         "utilization_count, successful_use_count, failed_recall_count, outcome_count, "
         "unknown_feedback_count, last_retrieved, last_injected, last_used, last_feedback, "
+        "support_grade, support_detail_json, support_graded_at, "
         "created_at, updated_at "
         "FROM associations WHERE association_id=?",
         (association_id,),
@@ -344,6 +348,7 @@ def associations_for(store: Store, memory_id: str, *, direction: str = "both") -
         "traversal_count, last_traversed, last_reinforced, retrieval_count, injection_count, "
         "utilization_count, successful_use_count, failed_recall_count, outcome_count, "
         "unknown_feedback_count, last_retrieved, last_injected, last_used, last_feedback, "
+        "support_grade, support_detail_json, support_graded_at, "
         "created_at, updated_at "
         f"FROM associations WHERE {where} ORDER BY created_at",
         params,
@@ -777,6 +782,7 @@ def _encode(field_name: str, value: Any) -> Any:
         "unresolved_questions", "counterfactual_refs", "triggers", "preconditions",
         "target_entities", "completion_evidence", "execution_history", "dependencies",
         "context", "provenance",
+        "support_detail",
     }:
         return _json(value)
     if isinstance(value, bool):
@@ -827,7 +833,9 @@ def _association_row(row: tuple) -> dict[str, Any]:
         "successful_use_count": int(row[25]), "failed_recall_count": int(row[26]),
         "outcome_count": int(row[27]), "unknown_feedback_count": int(row[28]),
         "last_retrieved": row[29], "last_injected": row[30], "last_used": row[31],
-        "last_feedback": row[32], "created_at": row[33], "updated_at": row[34],
+        "last_feedback": row[32], "support_grade": row[33],
+        "support_detail": _load(row[34]), "support_graded_at": row[35],
+        "created_at": row[36], "updated_at": row[37],
     }
 
 

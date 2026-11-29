@@ -34,6 +34,7 @@ class AssociationEdge:
     inhibition: float
     directed: bool = True
     provenance: dict[str, Any] = field(default_factory=dict)
+    support_grade: str | None = None
 
     @property
     def evidence_ids(self) -> tuple[str, ...]:
@@ -83,7 +84,7 @@ class AssociationGraph:
         current = (now or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z")
         rows = store.read(
             "SELECT association_id, source_id, target_id, relation_type, weight, "
-            "confidence, inhibition, directed, provenance_json FROM associations "
+            "confidence, inhibition, directed, provenance_json, support_grade FROM associations "
             "WHERE source_kind='memory' AND target_kind='memory' "
             "AND (validity_to IS NULL OR validity_to > ?)",
             (current,),
@@ -101,6 +102,7 @@ class AssociationGraph:
                 relation_type=str(row[3]), weight=float(row[4] or 0.0),
                 confidence=float(row[5] or 0.5), inhibition=float(row[6] or 0.0),
                 directed=bool(row[7]), provenance=provenance,
+                support_grade=str(row[9]) if row[9] is not None else None,
             ))
         return cls(edges)
 
@@ -109,6 +111,10 @@ class AssociationGraph:
 
     def degree(self, node_id: str) -> int:
         return len({edge.other(node_id) for edge in self._adjacency.get(node_id, [])})
+
+    @property
+    def nodes(self) -> tuple[str, ...]:
+        return tuple(sorted(self._adjacency))
 
     def neighbors(self, node_id: str, *, limit: int = 8) -> list[AssociationEdge]:
         return [

@@ -32,7 +32,7 @@ from .errors import StorageError
 from .policy import classify_provenance
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -786,10 +786,23 @@ def _migration_13(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_14(conn: sqlite3.Connection) -> None:
+    """Structural-support grades for derived associations."""
+    for statement in (
+        "ALTER TABLE associations ADD COLUMN support_grade TEXT",
+        "ALTER TABLE associations ADD COLUMN support_detail_json TEXT",
+        "ALTER TABLE associations ADD COLUMN support_graded_at TEXT",
+    ):
+        conn.execute(statement)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS associations_support ON associations (support_grade)"
+    )
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
     _migration_7, _migration_8, _migration_9, _migration_10, _migration_11, _migration_12,
-    _migration_13,
+    _migration_13, _migration_14,
 )
 
 
