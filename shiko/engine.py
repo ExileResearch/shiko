@@ -2203,6 +2203,7 @@ class Engine:
                 {
                     "memory_id": memory_id, "score": 0.0, "paths": [],
                     "path_ranks": {}, "raw": {}, "association_weight": 0.0,
+                    "association_signal": 0.0,
                     "association_paths": [],
                     "content": memory["revisions"][-1]["content"],
                     "kind": memory.get("kind"),
@@ -2446,11 +2447,15 @@ class Engine:
             layers["repair"]["candidates"] = len(hits) - before
 
         competition_pairs: list[tuple[str, str, float]] = []
+        association_stats = {"expanded": 0, "hub_suppressed": 0, "negative_skipped": 0}
         if exact is None and hits:
             seed_limit = int(spec.get("association_seeds", 12) or 12)
             hops = max(0, int(spec.get("association_hops", 2) or 2))
             fanout = max(1, int(spec.get("association_fanout", 8) or 8))
+            hub_cap = max(1, int(spec.get("association_hub_cap", 12) or 12))
+            hub_fanout = max(1, int(spec.get("association_hub_fanout", 2) or 2))
             min_weight = float(spec.get("association_min_weight", 0.05) or 0.05)
+            hop_decay = float(spec.get("association_hop_decay", 0.5) or 0.5)
             current = sorted(hits, key=lambda item: -hits[item]["score"])[:seed_limit]
             graph, rebuilt = self._association_graph()
             seed_miss = any(not graph.has_node(node) for node in current)
@@ -2464,40 +2469,60 @@ class Engine:
                     break
                 next_nodes: list[str] = []
                 for node in current:
-                    for edge in graph.neighbors(node, limit=fanout):
+                    degree = graph.degree(node)
+                    is_hub = degree > hub_cap
+                    if is_hub:
+                        association_stats["hub_suppressed"] += 1
+                    edge_limit = min(fanout, hub_fanout) if is_hub else fanout
+                    for edge in graph.neighbors(node, limit=edge_limit):
                         if edge.association_id in seen_edges:
                             continue
                         seen_edges.add(edge.association_id)
                         if abs(edge.weight) < min_weight:
                             continue
-                        if edge.relation_type in {"competes", "contrast"} and edge.source_id in hits and edge.target_id in hits:
-                            competition_pairs.append((edge.source_id, edge.target_id, abs(edge.weight)))
+                        neighbor = edge.other(node)
+                        if neighbor == node or not edge.accepts(node):
                             continue
-                        for neighbor in (edge.target_id, edge.source_id):
-                            if neighbor == node:
-                                continue
-                            is_new = neighbor not in hits
-                            entry = add(neighbor, "association", 0.35)
-                            if entry is not None:
-                                if is_new:
-                                    expanded += 1
-                                    next_nodes.append(neighbor)
-                                entry["association_weight"] = max(
-                                    float(entry.get("association_weight", 0.0)),
-                                    abs(edge.weight) * float(edge.confidence or 0.5),
-                                )
-                                entry["association_paths"].append({
-                                    "association_id": edge.association_id,
-                                    "relation": edge.relation_type,
-                                    "from": edge.source_id, "to": edge.target_id,
-                                    "weight": edge.weight,
-                                })
+                        effect = edge.effect * (hop_decay ** _hop)
+                        already_hit = neighbor in hits
+                        if effect < 0 and not already_hit:
+                            association_stats["negative_skipped"] += 1
+                            continue
+                        is_new = not already_hit
+                        entry = add(neighbor, "association", 0.35)
+                        if entry is None:
+                            continue
+                        if is_new:
+                            expanded += 1
+                            next_nodes.append(neighbor)
+                        entry["association_signal"] = float(entry.get("association_signal", 0.0)) + effect
+                        entry["association_weight"] = max(
+                            float(entry.get("association_weight", 0.0)), abs(effect),
+                        )
+                        entry["association_paths"].append({
+                            "association_id": edge.association_id,
+                            "relation": edge.relation_type,
+                            "from": edge.source_id, "to": edge.target_id,
+                            "from_node": node, "neighbor": neighbor,
+                            "weight": edge.weight, "effect": effect,
+                            "inhibitory": edge.inhibitory,
+                            "directed": edge.directed,
+                            "hop": _hop + 1,
+                            "evidence_ids": list(edge.evidence_ids),
+                        })
+                        if edge.relation_type in {"competes", "competition", "contrast"}:
+                            if edge.source_id in hits and edge.target_id in hits:
+                                competition_pairs.append((edge.source_id, edge.target_id, abs(edge.weight)))
                 current = next_nodes[:seed_limit]
+            association_stats["expanded"] = expanded
             layers["association"] = {
                 "status": "completed", "elapsed_ms": 0.0,
                 "candidates": expanded,
+                "hub_cap": hub_cap, "hub_suppressed": association_stats["hub_suppressed"],
+                "negative_skipped": association_stats["negative_skipped"],
             }
             trace["association_edges"] = len(seen_edges)
+            trace["association_stats"] = association_stats
             trace["graph"] = {
                 "nodes": graph.node_count, "edges": graph.edge_count,
                 "rebuilt": rebuilt, "seed_miss": seed_miss,
@@ -2600,7 +2625,7 @@ class Engine:
                 "utility": utility,
                 "recency": recency,
                 "confidence": float(entry.get("confidence") or 0.5),
-                "association": float(entry.get("association_weight", 0.0)),
+                "association": max(-1.0, min(1.0, float(entry.get("association_signal", 0.0)))),
                 "familiarity": familiarity,
                 "storage_strength": storage_strength,
                 "reinforcement": reinforcement,
@@ -2633,12 +2658,15 @@ class Engine:
                 - weights["inhibition"] * inhibition
             )
 
+        competition_penalty = float(spec.get("competition_penalty", 0.0) or 0.0)
         for source, target, weight in competition_pairs:
+            if competition_penalty <= 0:
+                break
             left, right = hits.get(source), hits.get(target)
             if left is None or right is None:
                 continue
             loser = left if left["final_score"] < right["final_score"] else right
-            loser["final_score"] -= 0.2 * weight
+            loser["final_score"] -= competition_penalty * weight
             loser.setdefault("competition", []).append({"with": source if loser is right else target, "weight": weight})
 
         ranked = sorted(

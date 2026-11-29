@@ -280,3 +280,112 @@ def pytest_approx(value: float):
     import pytest
 
     return pytest.approx(value, rel=1e-9, abs=1e-12)
+
+
+def test_graph_traversal_and_competition(tmp_path):
+    """Phase 5.3 — bounded signed traversal, hub caps and visible competition."""
+    engine = _engine(tmp_path)
+    at = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
+    contents = {
+        "hub": "workshop hub",
+        "alpha": "camera build alpha",
+        "beta": "camera build beta",
+        "competitor": "camera build competitor",
+        "rare": "rare diagnosis zephyr",
+        "cause": "causal source quasar",
+        "effect": "causal effect pulsar",
+    }
+    memories: dict[str, dict] = {}
+    for key, content in contents.items():
+        event_id = f"g53-{key}"
+        _event(engine, content, event_id=event_id, at=at)
+        memories[key] = _memory(engine, content, event_id, at=at, confidence=0.8)
+
+    def assoc(source: str, target: str, relation: str, weight: float, **kwargs):
+        return engine.add_association(
+            memories[source]["memory_id"], memories[target]["memory_id"],
+            relation_type=relation, weight=weight, confidence=0.8, **kwargs,
+        )
+
+    # A cycle is finite because edge/hop/seed caps terminate expansion.
+    assoc("alpha", "beta", "semantic", 0.8)
+    assoc("beta", "alpha", "semantic", 0.8)
+    # Positive association reaches a memory that lexical retrieval did not.
+    assoc("alpha", "rare", "causal", 0.7, provenance={"evidence_ids": ["g53-alpha"]})
+    # A negative edge lowers an already-retrieved competitor, not an unrelated one.
+    assoc("alpha", "competitor", "competes", 0.9)
+    # Direction matters for a causal edge.
+    assoc("cause", "effect", "causes", 0.8)
+    # A popular hub has many edges but only a bounded slice is expanded.
+    for index in range(20):
+        event_id = f"g53-decoy-{index}"
+        _event(engine, f"decoy note {index}", event_id=event_id, at=at)
+        decoy = _memory(engine, f"decoy note {index}", event_id, at=at)
+        engine.add_association(
+            memories["hub"]["memory_id"], decoy["memory_id"],
+            relation_type="semantic", weight=0.9,
+        )
+
+    trace: dict = {}
+    camera = engine.retrieve_candidates(
+        "camera build", limit=20, filters={"association_hops": 2}, trace=trace,
+    )
+    camera_by_id = {item["memory_id"]: item for item in camera}
+    alpha = camera_by_id[memories["alpha"]["memory_id"]]
+    beta = camera_by_id[memories["beta"]["memory_id"]]
+    competitor = camera_by_id[memories["competitor"]["memory_id"]]
+    rare = camera_by_id.get(memories["rare"]["memory_id"])
+    assert rare is not None and "association" in rare["paths"]
+    assert any(
+        path["relation"] == "causal" and path["effect"] > 0 and path["evidence_ids"]
+        for path in rare["association_paths"]
+    )
+    assert any(
+        path["relation"] == "competes" and path["effect"] < 0
+        for path in competitor["association_paths"]
+    )
+    assert beta["signals"]["association"] > 0
+    assert competitor["signals"]["association"] < 0
+    assert rare["signals"]["association"] > 0
+
+    ablated = {
+        item["memory_id"]: item for item in engine.retrieve_candidates(
+            "camera build", limit=20,
+            filters={"association_hops": 2, "weights": {"association": 0}},
+        )
+    }
+    assert ablated[memories["alpha"]["memory_id"]]["signals"]["association"] == alpha["signals"]["association"]
+    assert ablated[memories["competitor"]["memory_id"]]["signals"]["association"] == competitor["signals"]["association"]
+    assert ablated[memories["competitor"]["memory_id"]]["final_score"] > competitor["final_score"]
+
+    directed = engine.retrieve_candidates(
+        "pulsar", limit=10, filters={"association_hops": 2},
+    )
+    assert memories["effect"]["memory_id"] in {item["memory_id"] for item in directed}
+    reverse = engine.retrieve_candidates(
+        "pulsar", limit=10,
+        filters={"association_hops": 2, "association_min_weight": 0.01},
+    )
+    assert memories["cause"]["memory_id"] not in {item["memory_id"] for item in reverse}
+
+    hub_trace: dict = {}
+    hub_hits = engine.retrieve_candidates(
+        "workshop hub", limit=30,
+        filters={
+            "association_hops": 1, "association_hub_cap": 3,
+            "association_hub_fanout": 2,
+        },
+        trace=hub_trace,
+    )
+    hub_associations = [
+        item for item in hub_hits if "association" in item["paths"]
+    ]
+    assert len(hub_associations) <= 2
+    assert hub_trace["association_stats"]["hub_suppressed"] >= 1
+    assert hub_trace["association_stats"]["expanded"] <= 2
+
+    # The direct, non-associated candidate remains retrievable after the
+    # negative edge is considered.
+    direct = engine.retrieve_candidates(memories["competitor"]["memory_id"])
+    assert [item["memory_id"] for item in direct] == [memories["competitor"]["memory_id"]]
+    engine.close()
