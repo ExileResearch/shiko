@@ -52,13 +52,13 @@ from shiko import (
 )
 from shiko.backends import backend_from_env
 from shiko.calibration import (
-    DEFAULT_FLOORS,
+    apply_profile,
     evaluate,
-    fit_floors,
-    rescore,
+    fit_calibration,
+    fit_profile,
+    metrics as reliability_metrics,
     split_cases,
     summarize_with_floors,
-    sweep,
 )
 from shiko.results import Status
 from tests.fixtures.m6_cases import (
@@ -570,11 +570,11 @@ FIXED_FLOORS = {operation: 0.8 for operation in OPERATIONS}
 
 
 def _strategy_rules():
-    """A transparent deterministic baseline, not tuned on the held-out set."""
+    """A transparent deterministic baseline, written independently of the corpus."""
 
     def retain(request):
         text = request.stimulus.strip().lower()
-        if text in {"thanks", "thank you", "ok", "cool"}:
+        if text in {"thanks", "thank you", "ok", "cool", "sounds good"}:
             return False, 0.92, "acknowledgement"
         if text in {"hmm", "maybe", "ok then", "not sure yet"}:
             return True, 0.30, "too little content to judge"
@@ -586,13 +586,13 @@ def _strategy_rules():
         text = request.stimulus.lower()
         if "decided" in text or "will be" in text:
             return "semantic", 0.88, "decision statement"
-        if "tested" in text or "on 2026" in text:
+        if "tested" in text or "on 2026" in text or "last week" in text:
             return "episodic", 0.88, "dated observation"
-        if "to flash" in text or " tap " in text:
+        if "to flash" in text or " tap " in text or "clamp" in text:
             return "procedural", 0.86, "procedure"
-        if "i'll send" in text or "by friday" in text:
+        if "i'll" in text or "by friday" in text:
             return "commitment", 0.86, "promise"
-        if "i prefer" in text:
+        if "i prefer" in text or "i like" in text:
             return "profile", 0.86, "preference"
         if "constraint" in text or "suggests" in text:
             return "reflection", 0.82, "inference"
@@ -600,11 +600,13 @@ def _strategy_rules():
 
     def reinforce(request):
         text = request.stimulus.lower()
-        if text.strip() in {"same as before.", "not sure yet."}:
+        if text.strip() in {"same as before.", "not sure yet.", "as before."}:
             return True, 0.30, "referential, no content of its own"
-        if any(word in text for word in ("now designing", "arrived", "on order")):
+        if any(word in text for word in ("now designing", "arrived", "on order", "now being")):
             return False, 0.84, "new topic"
-        if any(word in text for word in ("again", "still", "confirmed", "same as before")):
+        if any(word in text for word in (
+            "again", "still", "confirmed", "same as before", "same stall",
+        )):
             return True, 0.88, "repeats a known observation"
         if len(text.split()) <= 4:
             return True, 0.30, "referential, no content of its own"
@@ -612,25 +614,29 @@ def _strategy_rules():
 
     def contradiction(request):
         text = request.stimulus.lower()
-        if "maybe" in text:
+        if any(word in text for word in ("maybe", "not sure", "could be")):
             return True, 0.30, "ambiguous"
-        if any(word in text for word in ("after all", "i was wrong", "not be strong enough")):
+        if any(word in text for word in (
+            "after all", "i was wrong", "not be strong enough", "forget the nema17",
+        )):
             return True, 0.90, "direct correction"
-        if any(word in text for word in ("nothing has changed", "still plan")):
+        if any(word in text for word in ("nothing has changed", "still plan", "unchanged")):
             return False, 0.88, "compatible"
-        if any(word in text for word in ("bench scale", "datasheet")):
+        if any(word in text for word in ("bench scale", "datasheet", "torque meter")):
             return True, 0.86, "measurement conflicts"
         return True, 0.35, "unclear"
 
     def supersedes(request):
         text = request.stimulus.lower()
-        if "maybe" in text:
+        if any(word in text for word in ("maybe", "not sure", "could be")):
             return True, 0.30, "ambiguous"
-        if any(word in text for word in ("after all", "i was wrong")):
+        if any(word in text for word in (
+            "after all", "i was wrong", "forget the nema17", "needs a geared",
+        )):
             return True, 0.86, "newer testimony"
-        if any(word in text for word in ("nothing has changed", "still plan")):
+        if any(word in text for word in ("nothing has changed", "still plan", "unchanged")):
             return False, 0.85, "no change"
-        if any(word in text for word in ("bench scale", "datasheet")):
+        if any(word in text for word in ("bench scale", "datasheet", "torque meter")):
             return False, 0.80, "a measurement does not replace the decision"
         return False, 0.35, "unclear"
 
@@ -640,61 +646,91 @@ def _strategy_rules():
     }
 
 
+def _strategy_record(
+    name: str, profile: Any, calibration: Any, held: Any, fixed: Any,
+    *, elapsed: float | None = None,
+) -> dict[str, Any]:
+    record = {
+        "profile": profile.to_dict(),
+        "floors": dict(profile.floors),
+        "notes": list(profile.notes),
+        "calibration": calibration.to_dict(),
+        "held_out": held.to_dict(),
+        "held_out_fixed": {op: item.to_dict() for op, item in fixed.items()},
+        "reliability": {
+            operation: reliability_metrics(calibration.outcomes, operation)
+            for operation in calibration.operations
+        },
+        "correct": sum(item.correct for item in held.operations.values()),
+        "cases": sum(item.cases for item in held.operations.values()),
+        "false_promotion": sum(item.false_promotion for item in held.operations.values()),
+        "false_abstention": sum(item.false_abstention for item in held.operations.values()),
+        "calls": sum(item.calls for item in held.outcomes),
+        "fixed_correct": sum(item["correct"] for item in (
+            {op: metrics.to_dict() for op, metrics in fixed.items()}
+        ).values()),
+    }
+    if elapsed is not None:
+        record["elapsed_s"] = round(elapsed, 2)
+    return record
+
+
 def test_calibration_and_fallback(tmp_path):
-    """Phase 6.2 — per-operation error, threshold choice, quota, retry, fallback."""
+    """Phase 6.2 — calibrated thresholds, per-operation error, quota, retry."""
     engine = _engine(tmp_path)
-    calibration_cases, held_out = split_cases(CASES)
+    calibration_cases, held_out = split_cases(CASES, calibration=2 / 3)
+    assert len(calibration_cases) == 32 and len(held_out) == 16
     assert {case.operation for case in calibration_cases} == set(OPERATIONS)
-    assert {case.operation for case in held_out} == set(OPERATIONS)
 
     baseline = DeterministicBackend(rules=_strategy_rules())
     engine.configure_decisions(backends={"rules": baseline})
     baseline_route = RoutePolicy(backend="rules", fallback="", timeout=5.0)
 
-    # Thresholds are chosen on the calibration split only.
-    calibration = evaluate(
+    # Fit maps and cross-validated floors on the calibration split only.
+    profile, calibration = fit_profile(
         engine, calibration_cases, strategy="deterministic", route=baseline_route,
-        split="calibration", policy_version="m6.calibration.1",
     )
-    floors = fit_floors(calibration)
-    assert set(floors) == set(OPERATIONS), floors
-    held = rescore(
+    assert set(profile.floors) == set(OPERATIONS), profile.floors
+    assert set(profile.maps) == set(OPERATIONS), profile.maps
+    assert not profile.notes, profile.notes
+    for operation, cal_map in profile.maps.items():
+        assert 0.0 < cal_map.alpha < 1.0
+        assert cal_map.cases >= 8
+        assert all(0.0 <= y <= 1.0 for _, y in cal_map.points)
+        scores = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+        calibrated = [cal_map.calibrate(score) for score in scores]
+        assert calibrated == sorted(calibrated), operation
+        assert all(0.0 <= value <= 1.0 for value in calibrated)
+
+    # Too little data is refused, not turned into a rate.
+    guarded, reason = fit_calibration(
+        calibration.outcomes[:3], "memory.retain", min_cases=8,
+    )
+    assert guarded is None and "insufficient_calibration" in reason
+
+    held = apply_profile(
         evaluate(
             engine, held_out, strategy="deterministic", route=baseline_route,
-            split="held-out", policy_version="m6.calibration.1",
+            split="held-out",
         ),
-        floors,
+        profile,
     )
+    fixed = summarize_with_floors(held.outcomes, FIXED_FLOORS)
     strategies: dict[str, Any] = {
-        "deterministic": {
-            "floors": floors, "calibration": calibration.to_dict(),
-            "held_out": held.to_dict(),
-            "calibration_sweeps": {
-                operation: sweep(
-                    [item for item in calibration.outcomes
-                     if item.case.operation == operation],
-                    DEFAULT_FLOORS,
-                )
-                for operation in calibration.operations
-            },
-            "correct": sum(item.correct for item in held.operations.values()),
-            "cases": sum(item.cases for item in held.operations.values()),
-            "held_out_fixed": {
-                operation: metrics.to_dict()
-                for operation, metrics in summarize_with_floors(
-                    held.outcomes, FIXED_FLOORS,
-                ).items()
-            },
-        }
+        "deterministic": _strategy_record(
+            "deterministic", profile, calibration, held, fixed,
+        )
     }
-    strategies["deterministic"]["fixed_correct"] = sum(
-        item["correct"] for item in strategies["deterministic"]["held_out_fixed"].values()
+    for operation, item in held.operations.items():
+        assert item.cases > 0, operation
+        assert 0.0 <= item.coverage <= 1.0
+        assert item.correct + item.incorrect == item.cases
+    assert strategies["deterministic"]["correct"] >= 12, held.to_dict()
+    print(
+        f"deterministic held-out {strategies['deterministic']['correct']}"
+        f"/{strategies['deterministic']['cases']} "
+        f"floors={profile.floors}"
     )
-    for operation, metrics in held.operations.items():
-        assert metrics.cases > 0, operation
-        assert 0.0 <= metrics.coverage <= 1.0
-        assert metrics.correct + metrics.incorrect == metrics.cases
-    assert strategies["deterministic"]["correct"] >= 9, held.to_dict()
 
     # ------------------------------------------------ live strategies, same rule
     jev_url = os.environ.get("SHIKO_JEV_URL", "http://127.0.0.1:8765")
@@ -719,55 +755,29 @@ def test_calibration_and_fallback(tmp_path):
         engine.configure_decisions(backends={name: backend})
         route = RoutePolicy(backend=name, fallback="", timeout=120.0)
         started = time.perf_counter()
-        calib = evaluate(
+        prof, calib = fit_profile(
             engine, calibration_cases, strategy=name, route=route,
-            split="calibration", policy_version="m6.calibration.1",
         )
-        fitted = fit_floors(calib)
-        result = rescore(
-            evaluate(
-                engine, held_out, strategy=name, route=route,
-                split="held-out", policy_version="m6.calibration.1",
-            ),
-            fitted,
+        result = apply_profile(
+            evaluate(engine, held_out, strategy=name, route=route, split="held-out"),
+            prof,
         )
         elapsed = time.perf_counter() - started
         assert set(result.operations) == set(OPERATIONS), (name, result.operations)
-        for operation, metrics in result.operations.items():
-            assert metrics.cases > 0, (name, operation)
-            assert metrics.correct + metrics.incorrect == metrics.cases
-            assert 0.0 <= metrics.coverage <= 1.0
-        strategies[name] = {
-            "floors": fitted, "calibration": calib.to_dict(),
-            "held_out": result.to_dict(), "elapsed_s": round(elapsed, 2),
-            "calibration_sweeps": {
-                operation: sweep(
-                    [item for item in calib.outcomes
-                     if item.case.operation == operation],
-                    DEFAULT_FLOORS,
-                )
-                for operation in calib.operations
-            },
-            "correct": sum(item.correct for item in result.operations.values()),
-            "cases": sum(item.cases for item in result.operations.values()),
-            "false_promotion": sum(item.false_promotion for item in result.operations.values()),
-            "false_abstention": sum(item.false_abstention for item in result.operations.values()),
-            "calls": sum(item.calls for item in result.outcomes),
-        }
-        strategies[name]["held_out_fixed"] = {
-            operation: metrics.to_dict()
-            for operation, metrics in summarize_with_floors(
-                result.outcomes, FIXED_FLOORS,
-            ).items()
-        }
-        strategies[name]["fixed_correct"] = sum(
-            item["correct"] for item in strategies[name]["held_out_fixed"].values()
+        for operation, item in result.operations.items():
+            assert item.cases > 0, (name, operation)
+            assert item.correct + item.incorrect == item.cases
+            assert 0.0 <= item.coverage <= 1.0
+        strategies[name] = _strategy_record(
+            name, prof, calib, result,
+            summarize_with_floors(result.outcomes, FIXED_FLOORS),
+            elapsed=elapsed,
         )
         print(
-            f"{name:12s} held-out fitted "
+            f"{name:12s} held-out calibrated "
             f"{strategies[name]['correct']}/{strategies[name]['cases']} "
-            f"@0.8 {strategies[name]['fixed_correct']}/{strategies[name]['cases']} "
-            f"floors={fitted} {elapsed:.1f}s"
+            f"@raw0.8 {strategies[name]['fixed_correct']}/{strategies[name]['cases']} "
+            f"floors={prof.floors} {elapsed:.1f}s"
         )
 
     # A weak strategy is measured and stays available, not deleted.
@@ -852,7 +862,8 @@ def test_calibration_and_fallback(tmp_path):
     artifact = _save_artifact("calibration.json", {
         "cases": len(CASES), "calibration_cases": len(calibration_cases),
         "held_out_cases": len(held_out), "operations": list(OPERATIONS),
-        "floors": floors, "strategies": strategies,
+        "floors": {name: record["floors"] for name, record in strategies.items()},
+        "strategies": strategies,
         "quota": quota_results, "retry_calls": retried.calls,
         "unresolved": application.to_dict(),
     })

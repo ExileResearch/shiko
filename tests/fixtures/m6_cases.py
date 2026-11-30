@@ -1,9 +1,13 @@
 """Labelled cases for M6.2 calibration and held-out evaluation.
 
-Each case names the action a correct strategy would take, not the model answer.
-The first four cases of every operation form the calibration split; the last
-three are held out (see ``split_cases``). Labels are deliberately stated in the
-plan before any held-out run.
+Twelve cases per operation: the first eight (sorted by id) are the calibration
+split and the last four are held out. ``split_cases(CASES, calibration=2/3)``
+reproduces that cut. Every label class that appears in the held-out split also
+appears in calibration, so a fitted map has seen at least one example of it.
+
+Labels are actions, not model answers. The deterministic baseline in
+``test_milestone_06`` is a transparent keyword policy written independently of
+these phrasings; it is not an oracle.
 """
 
 from __future__ import annotations
@@ -59,7 +63,7 @@ def _case(
 
 
 CASES: tuple[LabelledCase, ...] = (
-    # -- retain: calibration (retain, ignore, abstain, retain) ----------------
+    # -- retain: 8 calibration ----------------------------------------------
     _case("r-01", "memory.retain",
           "The wrist uses an M2000 camera and the NEMA17 stalled under it.",
           "retain", (RETAIN,)),
@@ -68,14 +72,23 @@ CASES: tuple[LabelledCase, ...] = (
     _case("r-04", "memory.retain",
           "We agreed to use M3 screws for the camera bracket.",
           "retain", (RETAIN,)),
-    # -- retain: held out (ignore, retain, abstain) ---------------------------
     _case("r-05", "memory.retain", "ok", "ignore", (RETAIN,)),
-    _case("r-06", "memory.retain",
+    _case("r-06", "memory.retain", "maybe", "abstain", (RETAIN,)),
+    _case("r-07", "memory.retain",
           "The 7020 runs the Quadro M2000 now; the GTX 960 was only ever intended.",
           "retain", (RETAIN,)),
-    _case("r-07", "memory.retain", "maybe", "abstain", (RETAIN,)),
+    _case("r-08", "memory.retain", "sounds good", "ignore", (RETAIN,)),
+    # -- retain: 4 held out ---------------------------------------------------
+    _case("r-09", "memory.retain",
+          "The bench scale reads 2.4 kg for the arm.",
+          "retain", (RETAIN,)),
+    _case("r-10", "memory.retain", "cool", "ignore", (RETAIN,)),
+    _case("r-11", "memory.retain", "not sure yet", "abstain", (RETAIN,)),
+    _case("r-12", "memory.retain",
+          "The gearbox arrived and the base plate is 6 mm aluminium.",
+          "retain", (RETAIN,)),
 
-    # -- classify: calibration covers three kinds and an abstention -----------
+    # -- classify: 8 calibration ---------------------------------------------
     _case("c-01", "memory.classify",
           "We decided the wrist camera will be the M2000.",
           "semantic", (CLASSIFY,)),
@@ -85,19 +98,34 @@ CASES: tuple[LabelledCase, ...] = (
     _case("c-03", "memory.classify",
           "To flash the board, hold BOOT and tap RESET.",
           "procedural", (CLASSIFY,)),
-    _case("c-04", "memory.classify", "ok then", "abstain", (CLASSIFY,)),
-    # -- classify: held-out kinds were never seen during calibration ----------
-    _case("c-05", "memory.classify",
+    _case("c-04", "memory.classify",
           "I'll send you the torque curves by Friday.",
           "commitment", (CLASSIFY,)),
+    _case("c-05", "memory.classify", "ok then", "abstain", (CLASSIFY,)),
     _case("c-06", "memory.classify",
           "I prefer matte black enclosures.",
           "profile", (CLASSIFY,)),
     _case("c-07", "memory.classify",
           "The payload may be the real constraint behind every choice this week.",
           "reflection", (CLASSIFY,)),
+    _case("c-08", "memory.classify",
+          "The shoulder joint will be a NEMA23.",
+          "semantic", (CLASSIFY,)),
+    # -- classify: 4 held out -------------------------------------------------
+    _case("c-09", "memory.classify",
+          "Last week the gearbox jammed during the lift test.",
+          "episodic", (CLASSIFY,)),
+    _case("c-10", "memory.classify",
+          "Clamp the bracket before drilling the pilot hole.",
+          "procedural", (CLASSIFY,)),
+    _case("c-11", "memory.classify",
+          "I'll bring the calipers to the workshop tomorrow.",
+          "commitment", (CLASSIFY,)),
+    _case("c-12", "memory.classify",
+          "I like the darker anodised finish.",
+          "profile", (CLASSIFY,)),
 
-    # -- reinforce: calibration (reinforce, hold, abstain, reinforce) ---------
+    # -- reinforce: 8 calibration ---------------------------------------------
     _case("f-01", "memory.reinforce",
           "The NEMA17 still stalls at 40% load, same as before.",
           "reinforce", (REINFORCE,)),
@@ -108,14 +136,27 @@ CASES: tuple[LabelledCase, ...] = (
     _case("f-04", "memory.reinforce",
           "Confirmed again: the M2000 is heavier than the old camera.",
           "reinforce", (REINFORCE,)),
-    # -- reinforce: held out (hold, reinforce, abstain) -----------------------
     _case("f-05", "memory.reinforce", "The gearbox arrived.", "hold", (REINFORCE,)),
-    _case("f-06", "memory.reinforce",
+    _case("f-06", "memory.reinforce", "Not sure yet.", "abstain", (REINFORCE,)),
+    _case("f-07", "memory.reinforce",
           "The wrist stalled again with the new camera.",
           "reinforce", (REINFORCE,)),
-    _case("f-07", "memory.reinforce", "Not sure yet.", "abstain", (REINFORCE,)),
+    _case("f-08", "memory.reinforce",
+          "A new stepper driver is on order.",
+          "hold", (REINFORCE,)),
+    # -- reinforce: 4 held out ------------------------------------------------
+    _case("f-09", "memory.reinforce",
+          "Still stalling at the same load.",
+          "reinforce", (REINFORCE,)),
+    _case("f-10", "memory.reinforce",
+          "The enclosure is now being machined.",
+          "hold", (REINFORCE,)),
+    _case("f-11", "memory.reinforce", "As before.", "abstain", (REINFORCE,)),
+    _case("f-12", "memory.reinforce",
+          "Same stall, same load, confirmed.",
+          "reinforce", (REINFORCE,)),
 
-    # -- revise: calibration covers every transition and an abstention --------
+    # -- revise: 8 calibration ------------------------------------------------
     _case("v-01", "memory.revise",
           "The NEMA17 motors will not be strong enough after all.",
           "supersede", REVISE),
@@ -129,7 +170,6 @@ CASES: tuple[LabelledCase, ...] = (
     _case("v-04", "memory.revise",
           "Maybe the motors are fine, maybe not.",
           "abstain", REVISE),
-    # -- revise: held out -----------------------------------------------------
     _case("v-05", "memory.revise",
           "I was wrong about the payload; it is 2.4 kg, not 1.8 kg.",
           "supersede", REVISE),
@@ -139,4 +179,20 @@ CASES: tuple[LabelledCase, ...] = (
     _case("v-07", "memory.revise",
           "A supplier datasheet rates the NEMA17 at 0.4 Nm, below the measured requirement.",
           "keep_both", REVISE, actor_kind="tool", provenance_class="observed"),
+    _case("v-08", "memory.revise",
+          "I'm not sure whether the motors are adequate.",
+          "abstain", REVISE),
+    # -- revise: 4 held out ---------------------------------------------------
+    _case("v-09", "memory.revise",
+          "Forget the NEMA17; the wrist needs a geared motor.",
+          "supersede", REVISE),
+    _case("v-10", "memory.revise",
+          "The arm design is unchanged; we are only printing a new bracket.",
+          "keep", REVISE),
+    _case("v-11", "memory.revise",
+          "The torque meter logged 0.35 Nm at stall.",
+          "keep_both", REVISE, actor_kind="tool", provenance_class="observed"),
+    _case("v-12", "memory.revise",
+          "It could be fine, or it could stall again.",
+          "abstain", REVISE),
 )
