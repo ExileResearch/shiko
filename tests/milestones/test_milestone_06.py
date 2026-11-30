@@ -263,6 +263,23 @@ def test_backend_contracts_and_composition(tmp_path):
     assert writes.suggested_writes[0]["action"] == "retain"
     assert sum(1 for item in writes.diagnostics if item.code == "decision.invalid_write") == 2
 
+    # A non-memory operation cannot suggest writes; the field is ignored visibly.
+    non_write = RecordedDecisionBackend(responses=[{
+        "answers": {"intent": {"value": "question", "confidence": 0.8}},
+        "suggested_writes": [{"action": "retrieve", "reason": "not a write"}],
+    }])
+    engine.configure_decisions(
+        backends={"proc": non_write},
+        routes={"recall.triage": RoutePolicy(backend="proc", fallback="")},
+    )
+    ignored = engine.decide(
+        "recall.triage", ARM_STIMULUS,
+        (DecisionQuestion("intent", "choice", "Intent?", options=("question", "command")),),
+    )
+    assert ignored.status is Status.OK
+    assert ignored.suggested_writes == ()
+    assert any(item.code == "decision.write_ignored" for item in ignored.diagnostics)
+
     # ------------------------------------------------- B. availability + fallback
     engine.configure_decisions(routes={
         "memory.retain": RoutePolicy(backend="jev", fallback="rules", timeout=0.5),

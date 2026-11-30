@@ -648,8 +648,14 @@ class GenerativeDecisionBackend:
     last_prompt: str = ""
 
     def decide(self, request: DecisionRequest, *, timeout: float = 60.0) -> BackendReply:
+        instructions = GENERATIVE_INSTRUCTIONS
+        if not request.operation.startswith("memory."):
+            instructions += (
+                "\nThis operation does not accept memory writes: return an empty "
+                "`suggested_writes` list and never invent an action name.\n"
+            )
         prompt = "\n\n".join((
-            GENERATIVE_INSTRUCTIONS,
+            instructions,
             request.render_for_generation(),
             "JSON ONLY:",
         ))
@@ -856,12 +862,20 @@ def normalize_answer(
 
 
 def _normalize_suggested_writes(
-    raw: Mapping[str, Any], request: DecisionRequest,
+    raw: Mapping[str, Any], request: DecisionRequest, *, allow: bool = True,
 ) -> tuple[list[dict[str, Any]], list[Diagnostic]]:
     writes: list[dict[str, Any]] = []
     diagnostics: list[Diagnostic] = []
     items = raw.get("suggested_writes")
     if items is None:
+        return writes, diagnostics
+    if not allow:
+        diagnostics.append(Diagnostic(
+            "decision.write_ignored",
+            "this operation does not accept write suggestions; they were ignored",
+            Severity.INFO,
+            {"operation": request.operation, "count": len(items) if isinstance(items, list) else 1},
+        ))
         return writes, diagnostics
     if not isinstance(items, list):
         diagnostics.append(Diagnostic(
@@ -1131,6 +1145,7 @@ class DecisionService:
 
         suggested, write_diagnostics = _normalize_suggested_writes(
             dict(reply.raw or {}), request,
+            allow=request.operation.startswith("memory."),
         )
         diagnostics.extend(write_diagnostics)
 
@@ -1143,8 +1158,11 @@ class DecisionService:
                  "abstained": list(abstained)},
             ))
 
+        rejected_writes = sum(
+            1 for item in write_diagnostics if item.severity is not Severity.INFO
+        )
         status = Status.DEGRADED if (
-            fallback_from or validation_failures or write_diagnostics
+            fallback_from or validation_failures or rejected_writes
         ) else Status.OK
         latency_ms = (time.perf_counter() - started) * 1000.0
         record = self._record_decision(
@@ -1398,9 +1416,15 @@ def decide_revision(
         incoming_at=incoming_at, current_at=current_at, explicit=admits_newer, direct=direct,
     )
     if transition.action == "supersede":
+        if admits_newer:
+            reason = "direct testimony and a bounded judgment agree that a newer state applies"
+        elif direct:
+            reason = "direct testimony contradicts the stored decision and is authoritative for this speaker"
+        else:
+            reason = "the evidence supports replacing the stored decision"
         return TransitionDecision(
             action="supersede",
-            reason="direct testimony and a bounded judgment agree that a newer state applies",
+            reason=reason,
             confidence=min(contradiction.confidence, supersedes.confidence),
             independent_roots=independent_roots, policy_version="m6.revision.1",
         )
