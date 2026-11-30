@@ -35,6 +35,8 @@ from typing import Any
 from shiko import (
     Actor,
     ActorKind,
+    ComposedBackend,
+    DecisionError,
     DecisionQuestion,
     DeterministicBackend,
     Engine,
@@ -49,7 +51,23 @@ from shiko import (
     open_engine,
 )
 from shiko.backends import backend_from_env
+from shiko.calibration import (
+    DEFAULT_FLOORS,
+    evaluate,
+    fit_floors,
+    rescore,
+    split_cases,
+    summarize_with_floors,
+    sweep,
+)
 from shiko.results import Status
+from tests.fixtures.m6_cases import (
+    CASES,
+    CLASSIFY,
+    REINFORCE,
+    RETAIN,
+    REVISE,
+)
 from tests.support import REPO_ROOT
 
 ARM_STIMULUS = (
@@ -540,4 +558,303 @@ def test_backend_contracts_and_composition(tmp_path):
                 live["jev"]["contradiction"]["value"],
             )
         )
+    engine.close()
+
+
+# --------------------------------------------------------------------------
+# Phase 6.2 — calibration and fallback
+# --------------------------------------------------------------------------
+
+OPERATIONS = ("memory.retain", "memory.classify", "memory.reinforce", "memory.revise")
+FIXED_FLOORS = {operation: 0.8 for operation in OPERATIONS}
+
+
+def _strategy_rules():
+    """A transparent deterministic baseline, not tuned on the held-out set."""
+
+    def retain(request):
+        text = request.stimulus.strip().lower()
+        if text in {"thanks", "thank you", "ok", "cool"}:
+            return False, 0.92, "acknowledgement"
+        if text in {"hmm", "maybe", "ok then", "not sure yet"}:
+            return True, 0.30, "too little content to judge"
+        if len(text.split()) <= 1:
+            return True, 0.30, "too little content to judge"
+        return True, 0.86, "states a part, decision, measurement or constraint"
+
+    def classify(request):
+        text = request.stimulus.lower()
+        if "decided" in text or "will be" in text:
+            return "semantic", 0.88, "decision statement"
+        if "tested" in text or "on 2026" in text:
+            return "episodic", 0.88, "dated observation"
+        if "to flash" in text or " tap " in text:
+            return "procedural", 0.86, "procedure"
+        if "i'll send" in text or "by friday" in text:
+            return "commitment", 0.86, "promise"
+        if "i prefer" in text:
+            return "profile", 0.86, "preference"
+        if "constraint" in text or "suggests" in text:
+            return "reflection", 0.82, "inference"
+        return "semantic", 0.30, "no clear kind"
+
+    def reinforce(request):
+        text = request.stimulus.lower()
+        if text.strip() in {"same as before.", "not sure yet."}:
+            return True, 0.30, "referential, no content of its own"
+        if any(word in text for word in ("now designing", "arrived", "on order")):
+            return False, 0.84, "new topic"
+        if any(word in text for word in ("again", "still", "confirmed", "same as before")):
+            return True, 0.88, "repeats a known observation"
+        if len(text.split()) <= 4:
+            return True, 0.30, "referential, no content of its own"
+        return True, 0.35, "unclear"
+
+    def contradiction(request):
+        text = request.stimulus.lower()
+        if "maybe" in text:
+            return True, 0.30, "ambiguous"
+        if any(word in text for word in ("after all", "i was wrong", "not be strong enough")):
+            return True, 0.90, "direct correction"
+        if any(word in text for word in ("nothing has changed", "still plan")):
+            return False, 0.88, "compatible"
+        if any(word in text for word in ("bench scale", "datasheet")):
+            return True, 0.86, "measurement conflicts"
+        return True, 0.35, "unclear"
+
+    def supersedes(request):
+        text = request.stimulus.lower()
+        if "maybe" in text:
+            return True, 0.30, "ambiguous"
+        if any(word in text for word in ("after all", "i was wrong")):
+            return True, 0.86, "newer testimony"
+        if any(word in text for word in ("nothing has changed", "still plan")):
+            return False, 0.85, "no change"
+        if any(word in text for word in ("bench scale", "datasheet")):
+            return False, 0.80, "a measurement does not replace the decision"
+        return False, 0.35, "unclear"
+
+    return {
+        "retain": retain, "memory_type": classify, "reinforce": reinforce,
+        "contradiction": contradiction, "supersedes": supersedes,
+    }
+
+
+def test_calibration_and_fallback(tmp_path):
+    """Phase 6.2 — per-operation error, threshold choice, quota, retry, fallback."""
+    engine = _engine(tmp_path)
+    calibration_cases, held_out = split_cases(CASES)
+    assert {case.operation for case in calibration_cases} == set(OPERATIONS)
+    assert {case.operation for case in held_out} == set(OPERATIONS)
+
+    baseline = DeterministicBackend(rules=_strategy_rules())
+    engine.configure_decisions(backends={"rules": baseline})
+    baseline_route = RoutePolicy(backend="rules", fallback="", timeout=5.0)
+
+    # Thresholds are chosen on the calibration split only.
+    calibration = evaluate(
+        engine, calibration_cases, strategy="deterministic", route=baseline_route,
+        split="calibration", policy_version="m6.calibration.1",
+    )
+    floors = fit_floors(calibration)
+    assert set(floors) == set(OPERATIONS), floors
+    held = rescore(
+        evaluate(
+            engine, held_out, strategy="deterministic", route=baseline_route,
+            split="held-out", policy_version="m6.calibration.1",
+        ),
+        floors,
+    )
+    strategies: dict[str, Any] = {
+        "deterministic": {
+            "floors": floors, "calibration": calibration.to_dict(),
+            "held_out": held.to_dict(),
+            "calibration_sweeps": {
+                operation: sweep(
+                    [item for item in calibration.outcomes
+                     if item.case.operation == operation],
+                    DEFAULT_FLOORS,
+                )
+                for operation in calibration.operations
+            },
+            "correct": sum(item.correct for item in held.operations.values()),
+            "cases": sum(item.cases for item in held.operations.values()),
+            "held_out_fixed": {
+                operation: metrics.to_dict()
+                for operation, metrics in summarize_with_floors(
+                    held.outcomes, FIXED_FLOORS,
+                ).items()
+            },
+        }
+    }
+    strategies["deterministic"]["fixed_correct"] = sum(
+        item["correct"] for item in strategies["deterministic"]["held_out_fixed"].values()
+    )
+    for operation, metrics in held.operations.items():
+        assert metrics.cases > 0, operation
+        assert 0.0 <= metrics.coverage <= 1.0
+        assert metrics.correct + metrics.incorrect == metrics.cases
+    assert strategies["deterministic"]["correct"] >= 9, held.to_dict()
+
+    # ------------------------------------------------ live strategies, same rule
+    jev_url = os.environ.get("SHIKO_JEV_URL", "http://127.0.0.1:8765")
+    health = _jev_health(jev_url)
+    completion = backend_from_env()
+    backends: dict[str, Any] = {}
+    if health is not None:
+        backends["jev"] = JevDecisionBackend(url=jev_url)
+    if completion is not None:
+        backends["generative"] = GenerativeDecisionBackend(backend=completion)
+    if "jev" in backends and "generative" in backends:
+        backends["composed"] = ComposedBackend(
+            primary=backends["jev"], escalator=backends["generative"],
+            escalate_below=0.7,
+        )
+    if not backends:
+        print("BLOCKED: no live strategy available; deterministic report only")
+        if os.environ.get("SHIKO_REQUIRE_MODEL") == "1" or os.environ.get("SHIKO_REQUIRE_JEV") == "1":
+            raise AssertionError("a live strategy was required but none is configured")
+
+    for name, backend in backends.items():
+        engine.configure_decisions(backends={name: backend})
+        route = RoutePolicy(backend=name, fallback="", timeout=120.0)
+        started = time.perf_counter()
+        calib = evaluate(
+            engine, calibration_cases, strategy=name, route=route,
+            split="calibration", policy_version="m6.calibration.1",
+        )
+        fitted = fit_floors(calib)
+        result = rescore(
+            evaluate(
+                engine, held_out, strategy=name, route=route,
+                split="held-out", policy_version="m6.calibration.1",
+            ),
+            fitted,
+        )
+        elapsed = time.perf_counter() - started
+        assert set(result.operations) == set(OPERATIONS), (name, result.operations)
+        for operation, metrics in result.operations.items():
+            assert metrics.cases > 0, (name, operation)
+            assert metrics.correct + metrics.incorrect == metrics.cases
+            assert 0.0 <= metrics.coverage <= 1.0
+        strategies[name] = {
+            "floors": fitted, "calibration": calib.to_dict(),
+            "held_out": result.to_dict(), "elapsed_s": round(elapsed, 2),
+            "calibration_sweeps": {
+                operation: sweep(
+                    [item for item in calib.outcomes
+                     if item.case.operation == operation],
+                    DEFAULT_FLOORS,
+                )
+                for operation in calib.operations
+            },
+            "correct": sum(item.correct for item in result.operations.values()),
+            "cases": sum(item.cases for item in result.operations.values()),
+            "false_promotion": sum(item.false_promotion for item in result.operations.values()),
+            "false_abstention": sum(item.false_abstention for item in result.operations.values()),
+            "calls": sum(item.calls for item in result.outcomes),
+        }
+        strategies[name]["held_out_fixed"] = {
+            operation: metrics.to_dict()
+            for operation, metrics in summarize_with_floors(
+                result.outcomes, FIXED_FLOORS,
+            ).items()
+        }
+        strategies[name]["fixed_correct"] = sum(
+            item["correct"] for item in strategies[name]["held_out_fixed"].values()
+        )
+        print(
+            f"{name:12s} held-out fitted "
+            f"{strategies[name]['correct']}/{strategies[name]['cases']} "
+            f"@0.8 {strategies[name]['fixed_correct']}/{strategies[name]['cases']} "
+            f"floors={fitted} {elapsed:.1f}s"
+        )
+
+    # A weak strategy is measured and stays available, not deleted.
+    for name in backends:
+        assert name in engine.decisions_status()["backends"]
+        assert strategies[name]["cases"] == len(held_out)
+
+    # -------------------------------------------------- quota exhaustion + recovery
+    quota_backend = RecordedDecisionBackend(responses=[
+        {"answers": {"retain": {"value": True, "confidence": 0.9}}}
+        for _ in range(8)
+    ])
+    engine.configure_decisions(
+        backends={"quota": quota_backend},
+        routes={"memory.retain": RoutePolicy(backend="quota", fallback="rules", quota=2)},
+    )
+    quota_results = []
+    for index in range(3):
+        result = engine.decide("memory.retain", f"the bracket uses M3 screws, pass {index}", (RETAIN,))
+        quota_results.append({
+            "index": index, "backend": result.backend, "status": result.status.value,
+            "fallback_from": result.fallback_from, "calls": result.calls,
+            "diagnostics": [item.code for item in result.diagnostics],
+        })
+    assert quota_results[0]["backend"] == "quota"
+    assert quota_results[1]["backend"] == "quota"
+    assert quota_results[2]["backend"] == "rules"
+    assert quota_results[2]["fallback_from"] == "quota"
+    assert "decision.quota_exhausted" in quota_results[2]["diagnostics"]
+    assert quota_results[2]["status"] == "degraded"
+    removed = engine.decisions.reset_quota()
+    assert removed >= 1
+    recovered = engine.decide("memory.retain", "the bracket uses M3 screws, after reset", (RETAIN,))
+    assert recovered.backend == "quota", recovered.to_dict()
+
+    # ------------------------------------------------------------- retry then success
+    retry_backend = RecordedDecisionBackend(responses=[
+        DecisionError("simulated 503", code="backend.http"),
+        {"answers": {"retain": {"value": True, "confidence": 0.9}}},
+    ])
+    engine.configure_decisions(
+        backends={"retry": retry_backend},
+        routes={"memory.retain": RoutePolicy(backend="retry", fallback="", retries=1, max_calls=2)},
+    )
+    retried = engine.decide("memory.retain", "the base plate is 6 mm aluminium", (RETAIN,))
+    assert retried.status is Status.OK
+    assert retried.calls == 2
+    assert any(item.code == "decision.retry" for item in retried.diagnostics)
+
+    # Exhausted retries fall back visibly, and a quota of zero is unlimited.
+    exhausted = RecordedDecisionBackend(responses=[DecisionError("still down", code="backend.http")])
+    engine.configure_decisions(
+        backends={"down": exhausted},
+        routes={"memory.retain": RoutePolicy(backend="down", fallback="rules", retries=2, max_calls=3)},
+    )
+    failed = engine.decide("memory.retain", "the base plate is 8 mm steel", (RETAIN,))
+    assert failed.backend == "rules"
+    assert failed.fallback_from == "down"
+    assert any(item.code == "decision.fallback" for item in failed.diagnostics)
+
+    # --------------------------------------- ambiguous case settles unresolved
+    engine.configure_decisions(
+        backends={"rules": baseline},
+        routes={"memory.retain": RoutePolicy(backend="rules", fallback="", min_confidence=0.8)},
+    )
+    ambiguous = next(
+        case for case in CASES
+        if case.operation == "memory.retain" and case.expected == "abstain"
+    )
+    unresolved = engine.decide(
+        ambiguous.operation, ambiguous.stimulus, ambiguous.questions, session_id="m6",
+    )
+    assert unresolved.answers["retain"]["abstained"] is True
+    application = engine.apply_decision(unresolved.decision_id)
+    assert application.action == "abstain", application.to_dict()
+    assert application.status is Status.OK
+    assert any(item.code == "decision.unresolved" for item in application.diagnostics)
+    ordinary = engine.decide("memory.retain", "the wrist uses an M2000 camera", (RETAIN,))
+    assert ordinary.status is Status.OK
+
+    # --------------------------------------------------------------- artifact
+    artifact = _save_artifact("calibration.json", {
+        "cases": len(CASES), "calibration_cases": len(calibration_cases),
+        "held_out_cases": len(held_out), "operations": list(OPERATIONS),
+        "floors": floors, "strategies": strategies,
+        "quota": quota_results, "retry_calls": retried.calls,
+        "unresolved": application.to_dict(),
+    })
+    print(f"calibration artifact: {artifact}")
     engine.close()

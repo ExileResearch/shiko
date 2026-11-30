@@ -46,6 +46,7 @@ from .results import Diagnostic, Severity, Status
 __all__ = [
     "ALLOWED_WRITE_ACTIONS",
     "DEFAULT_DECISION_POLICY",
+    "ComposedBackend",
     "DecisionAnswer",
     "DecisionBackend",
     "DecisionError",
@@ -694,6 +695,86 @@ class GenerativeDecisionBackend:
         )
 
 
+@dataclass
+class ComposedBackend:
+    """Escalate from a cheap bounded backend to a stronger one on low confidence.
+
+    This is the confidence cascade from the design notes: one bounded read, and
+    a second model only when the first is unsure. Both calls are recorded, so a
+    composed decision is never mistaken for a single-model one.
+    """
+
+    primary: DecisionBackend
+    escalator: DecisionBackend
+    escalate_below: float = 0.6
+    name: str = "composed"
+    model_id: str = ""
+    model_version: str = ""
+    calls: int = 0
+
+    def decide(self, request: DecisionRequest, *, timeout: float = DEFAULT_JEV_TIMEOUT) -> BackendReply:
+        started = time.perf_counter()
+        self.calls += 1
+        first = self.primary.decide(request, timeout=timeout)
+        weakest = self._weakest(first.answers)
+        if weakest is not None and weakest < self.escalate_below:
+            second = self.escalator.decide(request, timeout=timeout)
+            self.calls += 1
+            self.model_id = second.model_id or first.model_id or self.model_id
+            self.model_version = second.model_version or first.model_version or self.model_version
+            return BackendReply(
+                answers=second.answers, model_id=second.model_id,
+                model_version=second.model_version, backend=self.name,
+                latency_ms=(time.perf_counter() - started) * 1000.0, calls=2,
+                usage=dict(second.usage or {}),
+                raw={
+                    **dict(second.raw or {}), "escalated": True,
+                    "primary_model": first.model_id, "primary_id": first.backend,
+                    "primary_confidence": weakest, "escalate_below": self.escalate_below,
+                },
+            )
+        self.model_id = first.model_id or self.model_id
+        self.model_version = first.model_version or self.model_version
+        return BackendReply(
+            answers=first.answers, model_id=first.model_id,
+            model_version=first.model_version, backend=self.name,
+            latency_ms=(time.perf_counter() - started) * 1000.0, calls=1,
+            usage=dict(first.usage or {}),
+            raw={
+                **dict(first.raw or {}), "escalated": False,
+                "primary_model": first.model_id, "primary_id": first.backend,
+                "primary_confidence": weakest, "escalate_below": self.escalate_below,
+            },
+        )
+
+    @staticmethod
+    def _weakest(answers: Mapping[str, Mapping[str, Any]]) -> float | None:
+        values: list[float] = []
+        for raw in answers.values():
+            if not isinstance(raw, Mapping):
+                continue
+            if "noul" in raw:
+                try:
+                    p_true = float(raw["noul"])
+                except (TypeError, ValueError):
+                    continue
+                if 0.0 <= p_true <= 1.0:
+                    values.append(max(p_true, 1.0 - p_true))
+            elif "confidence" in raw:
+                try:
+                    values.append(_clamp(float(raw["confidence"])))
+                except (TypeError, ValueError):
+                    continue
+            elif isinstance(raw.get("probabilities"), Mapping):
+                probs = [
+                    float(value) for value in raw["probabilities"].values()
+                    if isinstance(value, (int, float))
+                ]
+                if probs:
+                    values.append(max(probs))
+        return min(values) if values else None
+
+
 def _first_json_object(text: str) -> dict[str, Any] | None:
     """Read the outermost JSON object from a model reply, fences tolerated."""
     stripped = str(text or "").strip()
@@ -920,12 +1001,14 @@ def _normalize_suggested_writes(
 
 @dataclass(frozen=True)
 class RoutePolicy:
-    """Per-operation routing, budget and confidence floor."""
+    """Per-operation routing, budget, retry, quota and confidence floor."""
 
     backend: str = "deterministic"
     fallback: str = ""
     timeout: float = DEFAULT_JEV_TIMEOUT
     max_calls: int = 1
+    retries: int = 0
+    quota: int = 0
     min_confidence: float = 0.0
     policy_version: str = DEFAULT_DECISION_POLICY
 
@@ -933,14 +1016,22 @@ class RoutePolicy:
         object.__setattr__(self, "backend", str(self.backend or "deterministic"))
         object.__setattr__(self, "fallback", str(self.fallback or ""))
         object.__setattr__(self, "timeout", float(self.timeout or DEFAULT_JEV_TIMEOUT))
-        object.__setattr__(self, "max_calls", int(self.max_calls or 1))
+        object.__setattr__(self, "max_calls", max(1, int(self.max_calls or 1)))
+        object.__setattr__(self, "retries", max(0, int(self.retries or 0)))
+        object.__setattr__(self, "quota", max(0, int(self.quota or 0)))
         object.__setattr__(self, "min_confidence", _clamp(float(self.min_confidence or 0.0)))
         object.__setattr__(self, "policy_version", str(self.policy_version or DEFAULT_DECISION_POLICY))
+
+    @property
+    def attempts(self) -> int:
+        """Total backend attempts allowed by the retry and call budgets."""
+        return max(1, min(1 + self.retries, self.max_calls))
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "backend": self.backend, "fallback": self.fallback, "timeout": self.timeout,
-            "max_calls": self.max_calls, "min_confidence": self.min_confidence,
+            "max_calls": self.max_calls, "retries": self.retries, "quota": self.quota,
+            "min_confidence": self.min_confidence,
             "policy_version": self.policy_version,
         }
 
@@ -951,6 +1042,8 @@ class RoutePolicy:
             fallback=str(data.get("fallback") or ""),
             timeout=float(data.get("timeout") or DEFAULT_JEV_TIMEOUT),
             max_calls=int(data.get("max_calls") or 1),
+            retries=int(data.get("retries") or 0),
+            quota=int(data.get("quota") or 0),
             min_confidence=float(data.get("min_confidence") or 0.0),
             policy_version=str(data.get("policy_version") or DEFAULT_DECISION_POLICY),
         )
@@ -1024,6 +1117,7 @@ class DecisionService:
         self._router = router or DecisionRouter()
         self._policy_version = policy_version
         self._record = record
+        self._quota: dict[tuple[str, str, str], int] = {}
 
     # -- configuration --------------------------------------------------
 
@@ -1068,16 +1162,14 @@ class DecisionService:
         fallback_from = ""
         fallback_reason = ""
         reply: BackendReply | None = None
+        calls_used = 0
 
         if backend is None:
             fallback_reason = "backend is not configured"
         else:
-            try:
-                reply = backend.decide(request, timeout=policy.timeout)
-            except (DecisionError, BackendError) as exc:
-                fallback_reason = f"{getattr(exc, 'code', 'decision.error')}: {exc}"
-            except Exception as exc:  # a broken backend is a degraded path
-                fallback_reason = f"decision.backend_failed: {exc}"
+            reply, calls_used, fallback_reason = self._call_backend(
+                backend, request, policy, diagnostics, label=backend_name,
+            )
 
         if reply is None and policy.fallback and policy.fallback != backend_name:
             fallback_backend = self._router.backend(policy.fallback)
@@ -1091,16 +1183,18 @@ class DecisionService:
                 ))
                 fallback_from = backend_name
                 backend_name = policy.fallback
-                try:
-                    reply = fallback_backend.decide(request, timeout=policy.timeout)
-                except Exception as exc:
+                reply, fallback_calls, fallback_reason = self._call_backend(
+                    fallback_backend, request, policy, diagnostics, label=backend_name,
+                )
+                calls_used += fallback_calls
+                if reply is None:
                     diagnostics.append(Diagnostic(
                         "decision.fallback_failed",
                         f"fallback backend '{backend_name}' also failed",
                         Severity.ERROR,
-                        {"operation": operation, "backend": backend_name, "reason": str(exc)},
+                        {"operation": operation, "backend": backend_name,
+                         "reason": fallback_reason},
                     ))
-                    reply = None
 
         if reply is None:
             diagnostic = Diagnostic(
@@ -1111,7 +1205,7 @@ class DecisionService:
             diagnostics.append(diagnostic)
             record = self._record_decision(
                 request=request, policy=policy, backend_name=backend_name,
-                reply=None, answers={}, abstained=(), suggested=(),
+                reply=None, calls=calls_used, answers={}, abstained=(), suggested=(),
                 status=Status.FAILED, latency_ms=(time.perf_counter() - started) * 1000.0,
                 fallback_from=fallback_from, fallback_reason=fallback_reason,
                 diagnostics=diagnostics,
@@ -1167,7 +1261,7 @@ class DecisionService:
         latency_ms = (time.perf_counter() - started) * 1000.0
         record = self._record_decision(
             request=request, policy=policy, backend_name=backend_name, reply=reply,
-            answers=answers, abstained=tuple(abstained), suggested=tuple(suggested),
+            calls=calls_used, answers=answers, abstained=tuple(abstained), suggested=tuple(suggested),
             status=status, latency_ms=latency_ms, fallback_from=fallback_from,
             fallback_reason=fallback_reason, diagnostics=diagnostics,
         )
@@ -1179,10 +1273,78 @@ class DecisionService:
             model_id=reply.model_id, model_version=reply.model_version,
             policy_version=policy.policy_version, input_hash=request.input_hash(),
             answers=answers, abstained=tuple(abstained), suggested_writes=tuple(suggested),
-            calls=int(reply.calls or 1), latency_ms=round(latency_ms, 3),
+            calls=calls_used, latency_ms=round(latency_ms, 3),
             fallback_from=fallback_from, fallback_reason=fallback_reason,
             context_ids=request.context_ids(), raw=dict(reply.raw or {}),
         )
+
+    # -- quota and retries ----------------------------------------------
+
+    def _quota_key(
+        self, label: str, request: DecisionRequest,
+    ) -> tuple[str, str, str]:
+        return (request.session_id, request.operation, label)
+
+    def quota_snapshot(self) -> dict[str, int]:
+        return {"/".join(key): value for key, value in sorted(self._quota.items())}
+
+    def reset_quota(
+        self, *, session_id: str | None = None, operation: str | None = None,
+    ) -> int:
+        """Forget quota spend, optionally for one session or operation."""
+        removed = 0
+        for key in list(self._quota):
+            if session_id is not None and key[0] != session_id:
+                continue
+            if operation is not None and key[1] != operation:
+                continue
+            del self._quota[key]
+            removed += 1
+        return removed
+
+    def _call_backend(
+        self,
+        backend: DecisionBackend,
+        request: DecisionRequest,
+        policy: RoutePolicy,
+        diagnostics: list[Diagnostic],
+        *,
+        label: str,
+    ) -> tuple[BackendReply | None, int, str]:
+        """Call a backend within its retry and quota budget."""
+        calls = 0
+        error = ""
+        key = self._quota_key(label, request)
+        for attempt in range(1, policy.attempts + 1):
+            if policy.quota > 0:
+                if self._quota.get(key, 0) >= policy.quota:
+                    diagnostics.append(Diagnostic(
+                        "decision.quota_exhausted",
+                        f"backend '{label}' has spent its quota for this operation",
+                        Severity.WARNING,
+                        {"backend": label, "operation": request.operation,
+                         "quota": policy.quota, "used": self._quota.get(key, 0)},
+                    ))
+                    return None, calls, "decision.quota_exhausted: the operation's call quota is spent"
+                self._quota[key] = self._quota.get(key, 0) + 1
+            calls += 1
+            try:
+                reply = backend.decide(request, timeout=policy.timeout)
+            except (DecisionError, BackendError) as exc:
+                error = f"{getattr(exc, 'code', 'decision.error')}: {exc}"
+            except Exception as exc:  # a broken backend is a degraded path
+                error = f"decision.backend_failed: {exc}"
+            else:
+                return reply, calls + max(0, int(reply.calls or 1) - 1), ""
+            if attempt < policy.attempts:
+                diagnostics.append(Diagnostic(
+                    "decision.retry",
+                    f"backend '{label}' failed; retrying",
+                    Severity.INFO,
+                    {"backend": label, "operation": request.operation,
+                     "attempt": attempt, "attempts": policy.attempts, "reason": error},
+                ))
+        return None, calls, error
 
     # -- records --------------------------------------------------------
 
@@ -1193,6 +1355,7 @@ class DecisionService:
         policy: RoutePolicy,
         backend_name: str,
         reply: BackendReply | None,
+        calls: int,
         answers: Mapping[str, Any],
         abstained: Sequence[str],
         suggested: Sequence[Mapping[str, Any]],
@@ -1225,7 +1388,7 @@ class DecisionService:
             "abstained_json": _canonical(list(abstained)),
             "suggested_json": _canonical(list(suggested)),
             "status": status.value,
-            "calls": int(reply.calls if reply else 0),
+            "calls": int(calls),
             "latency_ms": round(float(latency_ms), 3),
             "fallback_from": fallback_from,
             "fallback_reason": fallback_reason,
