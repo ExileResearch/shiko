@@ -55,6 +55,13 @@ default_fallback = "deterministic"
 # backend = "jev"
 # fallback = "deterministic"
 # timeout = 4
+# retries = 1          # attempts beyond the first, bounded by max_calls
+# max_calls = 2
+# quota = 200          # calls per session for this operation; 0 = unlimited
+#
+# A spent quota degrades to the fallback with `decision.quota_exhausted`.
+# A failed attempt is retried with `decision.retry`; an exhausted route is a
+# visible `decision.failed`, never a silent empty answer.
 #
 # [decisions.routes."recall.rerank"]
 # backend = "jev"
