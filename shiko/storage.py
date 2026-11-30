@@ -32,7 +32,7 @@ from .errors import StorageError
 from .policy import classify_provenance
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -862,10 +862,96 @@ def _migration_16(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_17(conn: sqlite3.Connection) -> None:
+    """Epistemic agenda: anomalies, questions and their links."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS anomalies (
+            anomaly_id    TEXT PRIMARY KEY,
+            owner_id      TEXT NOT NULL,
+            kind          TEXT NOT NULL,
+            trigger_type  TEXT NOT NULL DEFAULT '',
+            trigger_ref   TEXT NOT NULL DEFAULT '',
+            session_id    TEXT NOT NULL DEFAULT '',
+            scope         TEXT NOT NULL DEFAULT '',
+            summary       TEXT NOT NULL DEFAULT '',
+            detail_json   TEXT NOT NULL DEFAULT '{}',
+            severity      REAL NOT NULL DEFAULT 0.5,
+            novelty       REAL NOT NULL DEFAULT 0.5,
+            fingerprint   TEXT NOT NULL,
+            status        TEXT NOT NULL DEFAULT 'new',
+            premise_json  TEXT NOT NULL DEFAULT '[]',
+            occurrences   INTEGER NOT NULL DEFAULT 1,
+            policy_version TEXT NOT NULL DEFAULT '',
+            created_at    TEXT NOT NULL,
+            updated_at    TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS anomalies_fingerprint "
+        "ON anomalies (owner_id, fingerprint)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS anomalies_status ON anomalies (status, created_at)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS questions (
+            question_id    TEXT PRIMARY KEY,
+            owner_id       TEXT NOT NULL,
+            kind           TEXT NOT NULL,
+            scope          TEXT NOT NULL DEFAULT '',
+            text           TEXT NOT NULL,
+            priority       REAL NOT NULL DEFAULT 0.5,
+            uncertainty    REAL NOT NULL DEFAULT 0.5,
+            expected_gain  REAL NOT NULL DEFAULT 0.5,
+            cost_cap_json  TEXT NOT NULL DEFAULT '{}',
+            allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+            status         TEXT NOT NULL DEFAULT 'open',
+            attempts       INTEGER NOT NULL DEFAULT 0,
+            due_at         TEXT,
+            expires_at     TEXT,
+            resolution_ref TEXT,
+            dedupe_key     TEXT NOT NULL,
+            ancestry_json  TEXT NOT NULL DEFAULT '[]',
+            premise_json   TEXT NOT NULL DEFAULT '[]',
+            policy_version TEXT NOT NULL DEFAULT '',
+            created_at     TEXT NOT NULL,
+            updated_at     TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS questions_dedupe "
+        "ON questions (owner_id, dedupe_key)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS questions_status ON questions (status, priority)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS question_links (
+            link_id    TEXT PRIMARY KEY,
+            owner_id   TEXT NOT NULL,
+            question_id TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            target_id  TEXT NOT NULL,
+            role       TEXT NOT NULL DEFAULT 'premise',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS question_links_unique "
+        "ON question_links (question_id, target_type, target_id, role)"
+    )
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
     _migration_7, _migration_8, _migration_9, _migration_10, _migration_11, _migration_12,
-    _migration_13, _migration_14, _migration_15, _migration_16,
+    _migration_13, _migration_14, _migration_15, _migration_16, _migration_17,
 )
 
 

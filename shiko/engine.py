@@ -125,6 +125,22 @@ from .records import (
 )
 from .schema_map import PROPERTY_GROUPS, schema_map
 from .temporal import resolve_relative_time
+from .anomalies import (
+    ANOMALY_POLICY,
+    TRIAGE_POLICY,
+    AnomalyDraft,
+    TriageDecision,
+    decide_triage,
+    get_anomaly as get_anomaly_record,
+    get_question as get_question_record,
+    link_question,
+    list_anomalies,
+    list_questions,
+    promote_question,
+    record_anomaly as record_anomaly_record,
+    set_anomaly_status,
+    set_question_status,
+)
 from .decisions import (
     DecisionAnswer,
     DecisionQuestion,
@@ -781,7 +797,7 @@ class Engine:
             for current in (memory_id, other_memory_id):
                 conn.execute("UPDATE canonical_memories SET verification_status='disputed' WHERE memory_id=?", (current,))
                 conn.execute(
-                    "INSERT INTO classifications "
+                    "INSERT OR IGNORE INTO classifications "
                     "(classification_id, memory_id, axis, value, confidence, method, model_id, created_at) "
                     "VALUES (?, ?, 'conflict', ?, NULL, 'policy', NULL, ?)",
                     (new_id("cls"), current, other_memory_id if current == memory_id else memory_id, _utc_iso()),
@@ -792,7 +808,21 @@ class Engine:
                 detail={"with": other_memory_id if current == memory_id else memory_id,
                         "reason": reason, **decision.to_dict()},
             )
-        return {"memory_id": memory_id, "other_memory_id": other_memory_id, "policy_decision": decision.to_dict()}
+        anomaly = self.record_anomaly(
+            "contradiction",
+            f"memory {memory_id} conflicts with {other_memory_id}",
+            trigger_type="memory", trigger_ref=memory_id,
+            detail={"other_memory_id": other_memory_id, "reason": reason},
+            severity=0.7, novelty=0.6,
+            premise=(memory_id, other_memory_id),
+        )
+        triage = self._triage_anomaly(anomaly)
+        anomaly = self.get_anomaly(str(anomaly["anomaly_id"])) or anomaly
+        return {
+            "memory_id": memory_id, "other_memory_id": other_memory_id,
+            "policy_decision": decision.to_dict(),
+            "anomaly": anomaly, "triage": triage,
+        }
 
     def conflict_candidates(self, memory_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
         """Advisory near-duplicate/conflict candidates; never an automatic merge."""
@@ -3485,6 +3515,197 @@ class Engine:
             memory_id=memory_id, revision=mutation.get("revision"),
             replayed=False, transition=transition.to_dict(), mutation=mutation,
         )
+
+    # -- epistemic agenda ---------------------------------------------------
+
+    def record_anomaly(
+        self, kind: str, summary: str, *, trigger_type: str = "",
+        trigger_ref: str = "", scope: str = "", session_id: str = "",
+        detail: Mapping[str, Any] | None = None, severity: float = 0.5,
+        novelty: float = 0.5, premise: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Record a detected mismatch; a repeat merges into the existing row."""
+        self._ensure_open()
+        draft = AnomalyDraft(
+            kind=kind, summary=summary, trigger_type=trigger_type,
+            trigger_ref=trigger_ref, scope=scope, session_id=session_id,
+            detail=dict(detail or {}), severity=severity, novelty=novelty,
+            premise=tuple(premise),
+        )
+        return record_anomaly_record(self._store, self.owner_id, draft)
+
+    def anomalies(
+        self, *, status: str | None = None, limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return list_anomalies(self._store, status=status, limit=limit)
+
+    def get_anomaly(self, anomaly_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return get_anomaly_record(self._store, anomaly_id)
+
+    def questions(
+        self, *, status: str | None = None, scope: str | None = None, limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return list_questions(self._store, status=status, scope=scope, limit=limit)
+
+    def get_question(self, question_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return get_question_record(self._store, question_id)
+
+    def update_question_status(
+        self, question_id: str, status: str, *, resolution_ref: str | None = None,
+    ) -> dict[str, Any] | None:
+        self._ensure_open()
+        return set_question_status(
+            self._store, question_id, status, resolution_ref=resolution_ref,
+        )
+
+    def triage_anomalies(
+        self, *, limit: int = 50, backend: str = "",
+    ) -> list[dict[str, Any]]:
+        """Apply the bounded triage decision to every new anomaly.
+
+        The deterministic policy is the fallback. When a backend is named, it
+        may ignore, keep, ask or hand the signal over; an abstention leaves the
+        deterministic outcome in place and is recorded as abstained.
+        """
+        self._ensure_open()
+        results: list[dict[str, Any]] = []
+        for anomaly in list_anomalies(self._store, status="new", limit=limit):
+            results.append(self._triage_anomaly(anomaly, backend=backend))
+        return results
+
+    def _triage_anomaly(self, anomaly: Mapping[str, Any], *, backend: str = "") -> dict[str, Any]:
+        decision = decide_triage(anomaly)
+        model_id = ""
+        abstained = False
+        if backend:
+            judged, model_id, model_abstained = self._decide_triage_with_model(
+                anomaly, backend=backend,
+            )
+            abstained = model_abstained
+            if judged is not None:
+                decision = judged
+        question_id = ""
+        links = [("memory", item) for item in anomaly.get("premise") or []]
+        trigger_type = str(anomaly.get("trigger_type") or "")
+        trigger_ref = str(anomaly.get("trigger_ref") or "")
+        if trigger_type and trigger_ref and (trigger_type, trigger_ref) not in links:
+            links.append((trigger_type, trigger_ref))
+        if decision.outcome in {"ask", "investigate"}:
+            question = promote_question(
+                self._store, anomaly,
+                text=self._question_text(anomaly),
+                kind=self._question_kind(anomaly),
+                scope=str(anomaly.get("scope") or ""),
+                priority=float(anomaly.get("severity") or 0.5),
+                uncertainty=float(anomaly.get("novelty") or 0.5),
+                expected_gain=float(anomaly.get("severity") or 0.5),
+                cost_cap={"max_queries": 0, "max_fetches": 0, "max_seconds": 0},
+                allowed_tools=(),
+                links=links,
+                policy_version=decision.policy_version,
+            )
+            question_id = str(question.get("question_id") or "")
+            set_anomaly_status(self._store, str(anomaly["anomaly_id"]), "promoted")
+        elif decision.outcome == "ignore":
+            set_anomaly_status(self._store, str(anomaly["anomaly_id"]), "ignored")
+        else:
+            set_anomaly_status(self._store, str(anomaly["anomaly_id"]), "triaged")
+        return {
+            "anomaly_id": anomaly.get("anomaly_id"), "kind": anomaly.get("kind"),
+            "outcome": decision.outcome, "reason": decision.reason,
+            "confidence": decision.confidence, "abstained": abstained,
+            "model_id": model_id, "policy_version": decision.policy_version,
+            "question_id": question_id,
+        }
+
+    def _decide_triage_with_model(
+        self, anomaly: Mapping[str, Any], *, backend: str,
+    ) -> tuple[TriageDecision | None, str, bool]:
+        questions = (
+            DecisionQuestion(
+                "worth_asking", "noul",
+                "This unresolved signal is worth interrupting the user about.",
+                true_hint="The ambiguity blocks or changes a near-term answer.",
+                false_hint="It can wait, or it is noise.",
+            ),
+            DecisionQuestion(
+                "action", "choice", "What should happen to this signal?",
+                options=("ignore", "keep", "ask", "investigate"),
+            ),
+        )
+        result = self._decisions.decide(
+            "anomaly.triage", str(anomaly.get("summary") or ""), questions,
+            route=RoutePolicy(
+                backend=backend, fallback="", timeout=20.0,
+                policy_version=TRIAGE_POLICY,
+            ),
+        )
+        if result.status is Status.FAILED:
+            return None, "", False
+        action = result.answers.get("action") or {}
+        if action.get("abstained") or action.get("value") not in {
+            "ignore", "keep", "ask", "investigate",
+        }:
+            return None, result.model_id, True
+        return (
+            TriageDecision(
+                outcome=str(action["value"]),
+                reason=f"model triage ({result.model_id})",
+                confidence=float(action.get("confidence") or 0.0),
+                policy_version=TRIAGE_POLICY,
+                abstained=False,
+                model_id=result.model_id,
+            ),
+            result.model_id,
+            False,
+        )
+
+    @staticmethod
+    def _question_kind(anomaly: Mapping[str, Any]) -> str:
+        return {
+            "contradiction": "conflict_resolution",
+            "missing_profile_attribute": "missing_attribute",
+            "unresolved_reference": "clarification",
+        }.get(str(anomaly.get("kind") or ""), "verification")
+
+    @staticmethod
+    def _question_text(anomaly: Mapping[str, Any]) -> str:
+        kind = str(anomaly.get("kind") or "")
+        if kind == "contradiction":
+            return "Two stored memories disagree. Which one is current?"
+        if kind == "missing_profile_attribute":
+            attribute = (anomaly.get("detail") or {}).get("attribute", "")
+            return f"What is the missing profile attribute '{attribute}'?"
+        return str(anomaly.get("summary") or "An unresolved signal needs triage.")
+
+    def detect_profile_gaps(
+        self, profile_id: str, *, required: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Turn missing required profile attributes into scoped questions."""
+        self._ensure_open()
+        from .properties import get_profile as get_profile_record
+
+        profile = get_profile_record(self._store, profile_id)
+        if profile is None:
+            return []
+        attributes = profile.get("attributes") or {}
+        results: list[dict[str, Any]] = []
+        for name in required:
+            if str(attributes.get(name) or "").strip():
+                continue
+            anomaly = self.record_anomaly(
+                "missing_profile_attribute",
+                f"profile {profile.get('name') or profile_id} has no {name}",
+                trigger_type="profile", trigger_ref=profile_id,
+                scope=f"profile:{profile_id}",
+                detail={"attribute": name}, severity=0.6, novelty=0.6,
+            )
+            results.append(self._triage_anomaly(anomaly))
+        return results
 
     def record_outcome(
         self, memory_id: str, *, signal: str, value: float | None = None,

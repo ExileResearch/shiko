@@ -51,6 +51,7 @@ from shiko import (
     open_engine,
 )
 from shiko.backends import backend_from_env
+from shiko.storage import SCHEMA_VERSION
 from shiko.calibration import (
     apply_profile,
     evaluate,
@@ -215,7 +216,7 @@ def test_backend_contracts_and_composition(tmp_path):
     """Phase 6.1 — three backends, one contract, replayable policy application."""
     engine = _engine(tmp_path)
     _, rules_old, rules_new = _arm_fixture(engine, "rules")
-    assert engine.schema_version == 15
+    assert engine.schema_version == SCHEMA_VERSION
 
     # ---------------------------------------------------------------- A. rules
     rules = {
@@ -961,7 +962,7 @@ def test_decision_models_inside_recall(tmp_path):
 
     engine = _engine(tmp_path)
     ids = _seed_recall_corpus(engine)
-    assert engine.schema_version == 16
+    assert engine.schema_version == SCHEMA_VERSION
 
     def grades_for(cue: Mapping[str, Any]) -> dict[str, int]:
         return {ids[key]: int(grade) for key, grade in cue["grades"].items()}
@@ -1126,3 +1127,133 @@ def test_decision_models_inside_recall(tmp_path):
         f"false_recall={mean_false:.3f} weight={weight} | artifact: {artifact}"
     )
     engine.close()
+
+
+# --------------------------------------------------------------------------
+# Phase 6.4 — epistemic agenda and triage
+# --------------------------------------------------------------------------
+
+
+def test_epistemic_agenda_and_triage(tmp_path):
+    """Phase 6.4 — anomalies, deduplicated questions, triage, recall placement."""
+    engine = _engine(tmp_path)
+    _, old, new = _arm_fixture(engine, "anom")
+    before = engine.get_memory(old) or {}
+    before_confidence = float(before.get("confidence") or 0.0)
+    before_evidence = len(before.get("evidence") or [])
+
+    # ------------------------------------------------ conflict → anomaly + question
+    conflict = engine.mark_conflict(old, new)
+    anomaly = conflict["anomaly"]
+    assert anomaly["kind"] == "contradiction"
+    assert anomaly["status"] == "promoted"
+    assert conflict["triage"]["outcome"] == "ask"
+    assert conflict["triage"]["question_id"]
+
+    questions = engine.questions(status="open")
+    assert len(questions) == 1, questions
+    question = questions[0]
+    assert question["kind"] == "conflict_resolution"
+    links = {(item["target_type"], item["target_id"]) for item in question["links"]}
+    assert ("memory", old) in links and ("memory", new) in links
+    assert question["premise"] == [old, new]
+    assert question["policy_version"] == "m6.triage.1"
+
+    # --------------------------------------------------------------- deduplication
+    engine.mark_conflict(old, new)
+    assert len(engine.anomalies()) == 1
+    assert len(engine.questions()) == 1
+    assert engine.get_anomaly(anomaly["anomaly_id"])["occurrences"] == 2
+
+    # ------------------------------------------------------------ noise is ignored
+    noisy = engine.record_anomaly(
+        "sensory_outlier", "camera frame flickered for one frame",
+        trigger_ref="sensor-1", severity=0.1,
+    )
+    decisions = engine.triage_anomalies()
+    noise_decision = next(
+        item for item in decisions if item["anomaly_id"] == noisy["anomaly_id"]
+    )
+    assert noise_decision["outcome"] == "ignore"
+    assert engine.get_anomaly(noisy["anomaly_id"])["status"] == "ignored"
+    assert len(engine.questions()) == 1
+
+    # ------------------------------------------------------- missing profile attribute
+    profile = engine.register_profile(
+        "alpha", "agent", attributes={"timezone": "NST"},
+    )
+    gaps = engine.detect_profile_gaps(
+        profile["profile_id"], required=("timezone", "display_name"),
+    )
+    assert len(gaps) == 1, gaps
+    assert gaps[0]["outcome"] == "ask"
+    gap_question = engine.get_question(gaps[0]["question_id"]) or {}
+    assert gap_question["kind"] == "missing_attribute"
+    assert any(
+        item["target_type"] == "profile" and item["target_id"] == profile["profile_id"]
+        for item in gap_question["links"]
+    )
+    assert "display_name" in gap_question["text"]
+
+    # ------------------------------------------------ model triage abstains visibly
+    engine.configure_decisions(backends={
+        "triager": RecordedDecisionBackend(responses=[{
+            "answers": {
+                "worth_asking": {"value": True, "confidence": 0.9},
+                "action": {"abstain": True, "reason": "not confident enough"},
+            },
+        }]),
+    })
+    unresolved = engine.record_anomaly(
+        "unresolved_reference", "the bracket part number is unknown",
+        trigger_ref="pn-1", severity=0.7,
+    )
+    triaged = engine.triage_anomalies(backend="triager")
+    row = next(item for item in triaged if item["anomaly_id"] == unresolved["anomaly_id"])
+    assert row["abstained"] is True
+    assert row["question_id"], "the deterministic fallback kept the question open"
+    kept_open = engine.get_question(row["question_id"]) or {}
+    assert kept_open["status"] == "open"
+    records = engine.decision_records(operation="anomaly.triage", limit=5)
+    assert records, "the triage decision is recorded"
+    assert records[0]["policy_version"] == "m6.triage.1"
+
+    # ------------------------------------------------ recall presents unresolved work
+    recalled = engine.recall(
+        "Which motors are in the arm?", limit=5, budget_tokens=1200,
+        session_id="m6e", record_injection=True,
+    )
+    assert "<shiko-questions>" in recalled.context, recalled.context
+    assert "unresolved" in recalled.context
+    assert "disagree" in recalled.context
+    rows = engine.injection_log(session_id="m6e", limit=1)
+    assert rows and rows[0]["sections"].get("questions") is True
+
+    # ------------------------------------------- no canonical confidence or evidence change
+    after = engine.get_memory(old) or {}
+    assert float(after.get("confidence") or 0.0) == before_confidence
+    assert len(after.get("evidence") or []) == before_evidence
+    assert after.get("verification_status") == "disputed"
+
+    # ------------------------------------------------------------- survives reopen
+    anomaly_count = len(engine.anomalies())
+    question_count = len(engine.questions())
+    engine.close()
+    reopened = _engine(tmp_path)
+    assert len(reopened.anomalies()) == anomaly_count
+    assert len(reopened.questions()) == question_count
+    persisted = reopened.get_question(question["question_id"]) or {}
+    assert persisted["status"] == "open"
+    assert len(persisted["links"]) == 2
+    artifact = _save_artifact("epistemic-agenda.json", {
+        "anomalies": reopened.anomalies(),
+        "questions": reopened.questions(),
+        "decisions": triaged,
+        "recall_sections": rows[0]["sections"] if rows else {},
+    })
+    print(
+        f"anomalies={anomaly_count} questions={question_count} "
+        f"recall questions section={rows[0]['sections'].get('questions') if rows else None} "
+        f"| artifact: {artifact}"
+    )
+    reopened.close()

@@ -13,7 +13,8 @@ _QUOTAS = {
     "working": 0.15,
     "profile": 0.10,
     "episodes": 0.125,
-    "memory": 0.50,
+    "questions": 0.10,
+    "memory": 0.40,
     "gaps": 0.125,
 }
 
@@ -26,12 +27,13 @@ def assemble_band(
     working = frame.render(max_tokens=max(20, int(budget * _QUOTAS["working"])))
     profile = _profile_lines(store, max_tokens=max(20, int(budget * _QUOTAS["profile"])))
     episodes = _episode_lines(store, session_id, max_tokens=max(20, int(budget * _QUOTAS["episodes"])))
+    questions = _question_lines(store, max_tokens=max(20, int(budget * _QUOTAS["questions"])))
     memories = _fit(memory_lines + external_lines, max_tokens=max(20, int(budget * _QUOTAS["memory"])))
     gaps = frame.gaps_text(max_tokens=max(20, int(budget * _QUOTAS["gaps"])))
 
     sections: dict[str, Any] = {
         "working": bool(working), "profile": bool(profile), "episodes": bool(episodes),
-        "memory": bool(memories), "gaps": bool(gaps),
+        "questions": bool(questions), "memory": bool(memories), "gaps": bool(gaps),
         "budget_tokens": budget,
     }
     blocks: list[str] = []
@@ -43,6 +45,8 @@ def assemble_band(
         blocks.append(f"<shiko-episodes>\n{episodes}\n</shiko-episodes>")
     if memories:
         blocks.append(f"<shiko-recalled>\n{memories}\n</shiko-recalled>")
+    if questions:
+        blocks.append(f"<shiko-questions>\n{questions}\n</shiko-questions>")
     if gaps:
         blocks.append(f"<shiko-gaps>\n{gaps}\n</shiko-gaps>")
     text = "\n".join(blocks)
@@ -88,4 +92,20 @@ def _episode_lines(store: Any, session_id: str, *, max_tokens: int) -> str:
     for episode_id, title, goal, status in rows:
         line = f"episode {episode_id}: {title} [{status}]" + (f" — {goal}" if goal else "")
         lines.append(line)
+    return _fit(lines, max_tokens=max_tokens)
+
+
+def _question_lines(store: Any, *, max_tokens: int) -> str:
+    """Unresolved work, labelled as work rather than as a fact."""
+    lines: list[str] = []
+    try:
+        rows = store.read(
+            "SELECT text, status, priority FROM questions "
+            "WHERE status IN ('open', 'investigating', 'blocked') "
+            "ORDER BY priority DESC, created_at DESC LIMIT 3"
+        )
+    except Exception:
+        rows = []
+    for text, status, priority in rows:
+        lines.append(f"unresolved [{status}, p={float(priority):.2f}]: {text}")
     return _fit(lines, max_tokens=max_tokens)
