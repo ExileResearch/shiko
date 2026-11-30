@@ -32,7 +32,7 @@ from .errors import StorageError
 from .policy import classify_provenance
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -799,10 +799,59 @@ def _migration_14(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_15(conn: sqlite3.Connection) -> None:
+    """Decision audit: model identity, input provenance, outcome and replay."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS decision_records (
+            decision_id           TEXT PRIMARY KEY,
+            owner_id              TEXT NOT NULL,
+            operation             TEXT NOT NULL,
+            session_id            TEXT NOT NULL DEFAULT '',
+            turn                  INTEGER,
+            backend               TEXT NOT NULL,
+            model_id              TEXT NOT NULL DEFAULT '',
+            model_version         TEXT NOT NULL DEFAULT '',
+            policy_version        TEXT NOT NULL,
+            route_json            TEXT NOT NULL,
+            input_hash            TEXT NOT NULL,
+            input_provenance_json TEXT NOT NULL,
+            questions_json        TEXT NOT NULL,
+            answers_json          TEXT NOT NULL,
+            abstained_json        TEXT NOT NULL DEFAULT '[]',
+            suggested_json        TEXT NOT NULL DEFAULT '[]',
+            status                TEXT NOT NULL,
+            calls                 INTEGER NOT NULL DEFAULT 0,
+            latency_ms            REAL,
+            fallback_from         TEXT NOT NULL DEFAULT '',
+            fallback_reason       TEXT NOT NULL DEFAULT '',
+            backend_detail_json   TEXT NOT NULL DEFAULT '{}',
+            raw_json              TEXT NOT NULL DEFAULT '{}',
+            applied_action        TEXT NOT NULL DEFAULT '',
+            applied_digest        TEXT NOT NULL DEFAULT '',
+            applied_at            TEXT,
+            replay_of             TEXT,
+            created_at            TEXT NOT NULL
+        )
+        """
+    )
+    for statement in (
+        "CREATE INDEX IF NOT EXISTS decision_records_operation "
+        "ON decision_records (operation, created_at)",
+        "CREATE INDEX IF NOT EXISTS decision_records_input "
+        "ON decision_records (input_hash)",
+        "CREATE INDEX IF NOT EXISTS decision_records_status "
+        "ON decision_records (status, created_at)",
+        "CREATE INDEX IF NOT EXISTS decision_records_owner "
+        "ON decision_records (owner_id, created_at)",
+    ):
+        conn.execute(statement)
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
     _migration_7, _migration_8, _migration_9, _migration_10, _migration_11, _migration_12,
-    _migration_13, _migration_14,
+    _migration_13, _migration_14, _migration_15,
 )
 
 

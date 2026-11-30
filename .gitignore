@@ -26,3 +26,4 @@ logs/shiko.jsonl
 # Editor and OS noise
 .DS_Store
 .idea/
+docs/

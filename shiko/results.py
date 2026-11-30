@@ -245,6 +245,87 @@ class RecallResult(Result):
 
 
 @dataclass(frozen=True)
+class DecisionResult(Result):
+    """One bounded decision, or a replay of a recorded one.
+
+    ``answers`` is keyed by question name; each value carries ``value``,
+    ``confidence``, ``probabilities`` and ``abstained``. An abstention is a
+    completed judgment, not a missing one.
+    """
+
+    decision_id: str = ""
+    backend: str = ""
+    model_id: str = ""
+    model_version: str = ""
+    policy_version: str = ""
+    input_hash: str = ""
+    answers: Mapping[str, Any] = field(default_factory=dict)
+    abstained: tuple[str, ...] = ()
+    suggested_writes: tuple[dict[str, Any], ...] = ()
+    calls: int = 0
+    latency_ms: float = 0.0
+    fallback_from: str = ""
+    fallback_reason: str = ""
+    replay_of: str | None = None
+    applied_action: str = ""
+    applied_digest: str = ""
+    context_ids: tuple[str, ...] = ()
+    raw: Mapping[str, Any] = field(default_factory=dict)
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "decision_id": self.decision_id,
+            "backend": self.backend,
+            "model_id": self.model_id,
+            "model_version": self.model_version,
+            "policy_version": self.policy_version,
+            "input_hash": self.input_hash,
+            "answers": {name: dict(answer) for name, answer in self.answers.items()},
+            "abstained": list(self.abstained),
+            "suggested_writes": [dict(item) for item in self.suggested_writes],
+            "calls": self.calls,
+            "latency_ms": self.latency_ms,
+            "fallback_from": self.fallback_from,
+            "fallback_reason": self.fallback_reason,
+            "replay_of": self.replay_of,
+            "applied_action": self.applied_action,
+            "applied_digest": self.applied_digest,
+            "context_ids": list(self.context_ids),
+            "raw": dict(self.raw),
+        }
+
+
+@dataclass(frozen=True)
+class DecisionApplication(Result):
+    """The policy transition a decision produced, and the mutation it caused."""
+
+    decision_id: str = ""
+    action: str = ""
+    reason: str = ""
+    digest: str = ""
+    policy_version: str = ""
+    memory_id: str = ""
+    revision: int | None = None
+    replayed: bool = False
+    transition: Mapping[str, Any] = field(default_factory=dict)
+    mutation: Mapping[str, Any] = field(default_factory=dict)
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "decision_id": self.decision_id,
+            "action": self.action,
+            "reason": self.reason,
+            "digest": self.digest,
+            "policy_version": self.policy_version,
+            "memory_id": self.memory_id,
+            "revision": self.revision,
+            "replayed": self.replayed,
+            "transition": dict(self.transition),
+            "mutation": dict(self.mutation),
+        }
+
+
+@dataclass(frozen=True)
 class OutcomeResult(Result):
     memory_id: str = ""
     recorded: bool = False

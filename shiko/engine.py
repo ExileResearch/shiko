@@ -125,6 +125,22 @@ from .records import (
 )
 from .schema_map import PROPERTY_GROUPS, schema_map
 from .temporal import resolve_relative_time
+from .decisions import (
+    DecisionAnswer,
+    DecisionQuestion,
+    DecisionRouter,
+    DecisionService,
+    DeterministicBackend,
+    GenerativeDecisionBackend,
+    JevDecisionBackend,
+    RoutePolicy,
+    UnavailableBackend,
+    decide_retention,
+    decide_revision,
+    decision_digest,
+    load_decision_config,
+)
+from .backends import backend_from_env
 from .properties import (
     add_association as add_association_record,
     add_intention as add_intention_record,
@@ -151,6 +167,8 @@ from .properties import (
 from .results import (
     CaptureResult,
     CloseResult,
+    DecisionApplication,
+    DecisionResult,
     Diagnostic,
     MaintenanceResult,
     OpenResult,
@@ -185,6 +203,11 @@ class EngineConfig:
     embedder: str | None = None
     embed_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     kb_path: str | Path | None = None
+    decision_routes: Mapping[str, Any] | None = None
+    decision_default_backend: str = ""
+    decision_default_fallback: str = ""
+    decision_timeout: float = 0.0
+    jev_url: str | None = None
 
 
 def default_root() -> Path:
@@ -262,6 +285,7 @@ class Engine:
         self._working_frames: dict[str, WorkingFrame] = {}
         self._session_dynamics: dict[tuple[str, str], dict[str, Any]] = {}
         self._stage = ExtractionStage(self)
+        self._decisions = self._build_decision_service()
         self._pipeline = IngestionPipeline(
             store,
             debounce_ms=config.pipeline_debounce_ms,
@@ -3073,6 +3097,238 @@ class Engine:
             injection_id=injection_id, recall_signal=recall_signal,
         )
 
+    # -- bounded decisions --------------------------------------------------
+
+    @property
+    def decisions(self) -> DecisionService:
+        """The deployment's decision service (routing, records, replay)."""
+        return self._decisions
+
+    def decisions_status(self) -> dict[str, Any]:
+        """What is routed where, without revealing credentials."""
+        router = self._decisions.router
+        default = RoutePolicy()
+        return {
+            "backends": sorted(router.backends()),
+            "routes": router.routes(),
+            "default_backend": router.policy("__no_such_operation__").backend,
+            "default_fallback": router.policy("__no_such_operation__").fallback,
+            "policy_version": default.policy_version,
+            "records_table": "decision_records",
+        }
+
+    def configure_decisions(
+        self,
+        *,
+        backends: Mapping[str, Any] | None = None,
+        routes: Mapping[str, Any] | None = None,
+        default: RoutePolicy | None = None,
+    ) -> dict[str, Any]:
+        """Register a backend or change routing without reopening the engine."""
+        self._ensure_open()
+        self._decisions.configure(backends=backends, routes=routes, default=default)
+        return self.decisions_status()
+
+    def decide(
+        self,
+        operation: str,
+        stimulus: str,
+        questions: Sequence[DecisionQuestion],
+        *,
+        context: Any = None,
+        session_id: str = "",
+        turn: int | None = None,
+        source: str = "python",
+        route: RoutePolicy | None = None,
+    ) -> DecisionResult:
+        """Run one bounded decision and record it.
+
+        ``context`` may be a :class:`RecallResult` (the recalled band becomes the
+        supplied evidence) or a sequence of ``{"id", "text", ...}`` mappings.
+        """
+        self._ensure_open()
+        return self._decisions.decide(
+            operation, stimulus, questions,
+            context=self._decision_context(context),
+            session_id=session_id, turn=turn, source=source, route=route,
+        )
+
+    def decision_records(
+        self, *, operation: str | None = None, limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return self._decisions.records(operation=operation, limit=limit)
+
+    def replay_decision(self, decision_id: str) -> DecisionResult:
+        """Reconstruct a decision from its record; never calls a backend."""
+        self._ensure_open()
+        result = self._decisions.replay(decision_id)
+        diagnostic = result.diagnostics[0] if result.diagnostics else None
+        if diagnostic is not None:
+            self._diagnostics.emit(diagnostic)
+        return result
+
+    def apply_decision(
+        self,
+        decision_id: str,
+        *,
+        memory_id: str = "",
+        content: str = "",
+        replacement_memory_id: str = "",
+        actor_kind: str = "user",
+        provenance_class: str = "stated",
+        independent_roots: int = 1,
+        incoming_at: str = "",
+        current_at: str = "",
+        threshold: float = 0.6,
+        policy_version: str = "m6.revision.1",
+    ) -> DecisionApplication:
+        """Apply the policy binding for a recorded decision.
+
+        The decision stays an input: this method computes the transition,
+        records a stable digest, and performs only the memory mutation the
+        policy named. It never selects a host or robot action.
+        """
+        self._ensure_open()
+        record = self._decisions.get(decision_id)
+        if record is None:
+            diagnostic = Diagnostic(
+                "decision.unknown_record", "cannot apply an unknown decision",
+                Severity.ERROR, {"decision_id": decision_id},
+            )
+            self._diagnostics.emit(diagnostic)
+            return DecisionApplication(
+                operation="apply_decision", status=Status.FAILED,
+                diagnostics=(diagnostic,), decision_id=decision_id,
+            )
+        answers = {
+            name: DecisionAnswer.from_dict(answer)
+            for name, answer in (record.get("answers") or {}).items()
+        }
+        operation = str(record.get("operation") or "")
+        try:
+            if operation in {"memory.retain", "retention"}:
+                transition = decide_retention(answers["retain"], threshold=threshold)
+            elif operation in {"memory.revise", "memory.supersede", "revision"}:
+                transition = decide_revision(
+                    contradiction=answers["contradiction"],
+                    supersedes=answers["supersedes"],
+                    actor_kind=actor_kind, provenance_class=provenance_class,
+                    independent_roots=independent_roots,
+                    incoming_at=incoming_at, current_at=current_at,
+                    threshold=threshold,
+                )
+            else:
+                diagnostic = Diagnostic(
+                    "decision.no_policy_binding",
+                    "this operation has no memory-policy binding; the caller owns the outcome",
+                    Severity.WARNING, {"decision_id": decision_id, "operation": operation},
+                )
+                self._diagnostics.emit(diagnostic)
+                return DecisionApplication(
+                    operation="apply_decision", status=Status.UNSUPPORTED,
+                    diagnostics=(diagnostic,), decision_id=decision_id,
+                )
+        except KeyError as exc:
+            diagnostic = Diagnostic(
+                "decision.missing_answer",
+                "the recorded decision lacks an answer the policy binding needs",
+                Severity.ERROR, {"decision_id": decision_id, "answer": str(exc)},
+            )
+            self._diagnostics.emit(diagnostic)
+            return DecisionApplication(
+                operation="apply_decision", status=Status.FAILED,
+                diagnostics=(diagnostic,), decision_id=decision_id,
+            )
+
+        digest = decision_digest(record, transition)
+        previous = str(record.get("applied_digest") or "")
+        if previous:
+            if previous == digest:
+                return DecisionApplication(
+                    operation="apply_decision", status=Status.OK,
+                    diagnostics=(Diagnostic(
+                        "decision.replayed",
+                        "the same decision and policy already produced this outcome",
+                        Severity.INFO, {"decision_id": decision_id, "digest": digest},
+                    ),),
+                    decision_id=decision_id, action=transition.action,
+                    reason=transition.reason, digest=digest,
+                    policy_version=transition.policy_version, replayed=True,
+                    transition=transition.to_dict(),
+                )
+            diagnostic = Diagnostic(
+                "decision.already_applied",
+                "this decision was already applied with a different outcome",
+                Severity.ERROR,
+                {"decision_id": decision_id, "applied_digest": previous, "digest": digest},
+            )
+            self._diagnostics.emit(diagnostic)
+            return DecisionApplication(
+                operation="apply_decision", status=Status.FAILED,
+                diagnostics=(diagnostic,), decision_id=decision_id,
+                action=transition.action, digest=digest,
+            )
+
+        mutation: dict[str, Any] = {}
+        status = Status.OK
+        diagnostics: list[Diagnostic] = []
+        try:
+            if transition.action == "supersede":
+                if not memory_id or not replacement_memory_id:
+                    raise ShikoError(
+                        "supersede needs the old and replacement memory ids",
+                        detail={"memory_id": memory_id,
+                                "replacement_memory_id": replacement_memory_id},
+                    )
+                outcome = self.supersede_memory(
+                    memory_id, replacement_memory_id, policy_version=policy_version,
+                    reason=transition.reason,
+                )
+                mutation = {
+                    "memory_id": memory_id,
+                    "replacement_memory_id": replacement_memory_id,
+                    "status": (outcome.get("old") or {}).get("status"),
+                }
+            elif transition.action == "revise":
+                if not memory_id or not content:
+                    raise ShikoError(
+                        "revise needs a memory id and content",
+                        detail={"memory_id": memory_id},
+                    )
+                outcome = self.revise_memory(
+                    memory_id, content, policy_version=policy_version,
+                )
+                revision = (outcome.get("appended_revision") or {}).get("revision")
+                mutation = {"memory_id": memory_id, "revision": revision}
+            elif transition.action == "keep_both" and memory_id:
+                mutation = {"memory_id": memory_id, "status": "active", "conflict": True}
+        except ShikoError as exc:
+            diagnostic = Diagnostic(
+                "decision.mutation_failed", str(exc), Severity.ERROR,
+                {"decision_id": decision_id, "action": transition.action},
+            )
+            diagnostics.append(diagnostic)
+            self._diagnostics.emit(diagnostic)
+            status = Status.FAILED
+        else:
+            if transition.action == "abstain":
+                diagnostics.append(Diagnostic(
+                    "decision.unresolved",
+                    "the decision abstained; the transition remains inspectable and open",
+                    Severity.WARNING, {"decision_id": decision_id},
+                ))
+            self._decisions.mark_applied(
+                decision_id, action=transition.action, digest=digest,
+            )
+        return DecisionApplication(
+            operation="apply_decision", status=status, diagnostics=tuple(diagnostics),
+            decision_id=decision_id, action=transition.action, reason=transition.reason,
+            digest=digest, policy_version=transition.policy_version,
+            memory_id=memory_id, revision=mutation.get("revision"),
+            replayed=False, transition=transition.to_dict(), mutation=mutation,
+        )
+
     def record_outcome(
         self, memory_id: str, *, signal: str, value: float | None = None,
         note: str = "", at: datetime | None = None, session_id: str = "",
@@ -3168,6 +3424,72 @@ class Engine:
         self.close()
 
     # -- internals ----------------------------------------------------------
+
+    def _build_decision_service(self) -> DecisionService:
+        """Compose the default backends once per open; routing stays mutable."""
+        settings = load_decision_config()
+        routes: dict[str, Any] = dict(settings.get("routes") or {})
+        routes.update(dict(self._config.decision_routes or {}))
+        jev_key = os.environ.get(
+            str(settings.get("jev_api_key_env") or "SHIKO_JEV_API_KEY"), ""
+        ).strip()
+        backends: dict[str, Any] = {
+            "deterministic": DeterministicBackend(),
+            "jev": JevDecisionBackend(
+                url=str(self._config.jev_url or settings.get("jev_url")), api_key=jev_key,
+            ),
+        }
+        completion = backend_from_env()
+        if completion is not None:
+            backends["generative"] = GenerativeDecisionBackend(backend=completion)
+        else:
+            backends["generative"] = UnavailableBackend(
+                "generative", "no completion backend is configured for this deployment",
+            )
+        default = RoutePolicy(
+            backend=str(
+                self._config.decision_default_backend
+                or settings.get("default_backend")
+                or "deterministic"
+            ),
+            fallback=str(
+                self._config.decision_default_fallback
+                or settings.get("default_fallback")
+                or "deterministic"
+            ),
+            timeout=float(
+                self._config.decision_timeout or settings.get("jev_timeout") or 8.0
+            ),
+        )
+        router = DecisionRouter(backends=backends, routes=routes, default=default)
+        return DecisionService(self._store, self._manifest.owner_id, router=router)
+
+    def _decision_context(self, context: Any) -> tuple[dict[str, Any], ...]:
+        """Normalise a recall result or a list of labelled evidence items."""
+        if context is None:
+            return ()
+        if isinstance(context, RecallResult):
+            items: list[dict[str, Any]] = []
+            for memory_id in context.memory_ids:
+                memory = self.get_memory(memory_id) or {}
+                revisions = memory.get("revisions") or []
+                current = next(
+                    (item for item in revisions
+                     if str(item.get("revision")) == str(memory.get("current_revision"))),
+                    revisions[-1] if revisions else {},
+                )
+                items.append({
+                    "id": memory_id,
+                    "text": str(current.get("content") or ""),
+                    "kind": memory.get("kind"),
+                    "confidence": memory.get("confidence"),
+                    "event_time": current.get("event_time"),
+                    "source": "recalled_material",
+                })
+            return tuple(items)
+        if isinstance(context, Mapping):
+            return (dict(context),)
+        return tuple(dict(item) for item in context)
 
     def _ensure_open(self) -> None:
         if self._closed:

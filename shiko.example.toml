@@ -26,3 +26,38 @@ timeout = 90
 # Optional: override or add request headers.
 # [llm.headers]
 # x-opencode-session = "shiko-local"
+
+# ---------------------------------------------------------------------------
+# Bounded decision models (M6).
+#
+# One route per operation. A route that cannot answer degrades to its fallback
+# with a diagnostic; a decision that no backend could produce is a visible
+# failure rather than a silent "no". Every decision is written to
+# `decision_records` with model identity, input provenance, latency, calls and
+# the policy version, so an accepted decision replays to the same mutation.
+# ---------------------------------------------------------------------------
+[decisions]
+# A local Jev-Style server (see ~/Desktop/jev-service.sh). The core is a
+# stdlib client; the model runs in its own environment behind the server.
+jev_url = "http://127.0.0.1:8765"
+jev_timeout = 8
+# default_backend = "deterministic"
+default_fallback = "deterministic"
+
+# Per-operation routing. Any operation without a route uses the default.
+# [decisions.routes."memory.retain"]
+# backend = "generative"
+# fallback = "deterministic"
+# timeout = 60
+# min_confidence = 0.6
+#
+# [decisions.routes."memory.revise"]
+# backend = "jev"
+# fallback = "deterministic"
+# timeout = 4
+#
+# [decisions.routes."recall.rerank"]
+# backend = "jev"
+# fallback = "deterministic"
+# timeout = 3
+# min_confidence = 0.55
