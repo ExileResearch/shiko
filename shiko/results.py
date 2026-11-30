@@ -210,6 +210,7 @@ class RecallResult(Result):
     baseline_order: tuple[str, ...] = ()
     injection_id: str | None = None
     recall_signal: Mapping[str, Any] = field(default_factory=dict)
+    rerank_trace: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
     def unavailable(cls, *, reason: str, code: str = "recall.unavailable") -> "RecallResult":
@@ -241,6 +242,7 @@ class RecallResult(Result):
             "baseline_order": list(self.baseline_order),
             "injection_id": self.injection_id,
             "recall_signal": dict(self.recall_signal),
+            "rerank_trace": dict(self.rerank_trace),
         }
 
 

@@ -107,6 +107,14 @@ from .llm_config import (
     build_backend,
     load_settings,
 )
+from .ranking import (
+    choose_weight,
+    dcg,
+    false_recall,
+    ndcg,
+    rerank_order,
+    sweep_weight,
+)
 from .results import (
     CaptureResult,
     CloseResult,
@@ -211,6 +219,13 @@ __all__ = [
     "summarize",
     "summarize_with_floors",
     "sweep",
+    # ranking evaluation
+    "choose_weight",
+    "dcg",
+    "false_recall",
+    "ndcg",
+    "rerank_order",
+    "sweep_weight",
     "ConfigError",
     "LLMSettings",
     "build_backend",

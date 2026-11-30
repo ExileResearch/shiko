@@ -32,7 +32,7 @@ from .errors import StorageError
 from .policy import classify_provenance
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -848,10 +848,24 @@ def _migration_15(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migration_16(conn: sqlite3.Connection) -> None:
+    """Recall-injection policy version and rerank audit."""
+    conn.execute(
+        "ALTER TABLE recall_injections ADD COLUMN policy_version TEXT NOT NULL DEFAULT ''"
+    )
+    conn.execute(
+        "ALTER TABLE recall_injections ADD COLUMN rerank_json TEXT NOT NULL DEFAULT '{}'"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS recall_injections_policy "
+        "ON recall_injections (policy_version, created_at)"
+    )
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
     _migration_7, _migration_8, _migration_9, _migration_10, _migration_11, _migration_12,
-    _migration_13, _migration_14, _migration_15,
+    _migration_13, _migration_14, _migration_15, _migration_16,
 )
 
 

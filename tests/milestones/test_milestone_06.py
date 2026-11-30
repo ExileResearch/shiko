@@ -30,7 +30,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from shiko import (
     Actor,
@@ -868,4 +868,261 @@ def test_calibration_and_fallback(tmp_path):
         "unresolved": application.to_dict(),
     })
     print(f"calibration artifact: {artifact}")
+    engine.close()
+
+
+# --------------------------------------------------------------------------
+# Phase 6.3 — decision models inside recall
+# --------------------------------------------------------------------------
+
+RERANK_WEIGHTS = (0.0, 0.05, 0.1, 0.2, 0.3, 0.5)
+RERANK_K = 3
+FALSE_RECALL_BOUND = 0.25
+
+
+class _GradeOracle:
+    """A perfect reranker: an upper bound, not a model."""
+
+    name = "oracle"
+    model_id = "grade-oracle"
+    model_version = "1"
+    calls = 0
+
+    def __init__(self, grades: Mapping[str, int]) -> None:
+        self._grades = dict(grades)
+
+    def decide(self, request: Any, *, timeout: float = 0.0) -> Any:
+        from shiko.decisions import BackendReply
+
+        self.calls += 1
+        answers: dict[str, Any] = {}
+        for question in request.questions:
+            memory_id = question.name[len("cand_"):]
+            grade = int(self._grades.get(memory_id, 0))
+            probability = 0.95 if grade >= 2 else (0.75 if grade == 1 else 0.08)
+            answers[question.name] = {"noul": probability}
+        return BackendReply(
+            answers=answers, model_id=self.model_id, model_version="1", backend="oracle",
+        )
+
+
+class _FailingBackend:
+    name = "down"
+    model_id = ""
+    model_version = ""
+    calls = 0
+
+    def decide(self, request: Any, *, timeout: float = 0.0) -> Any:
+        self.calls += 1
+        raise DecisionError("simulated rerank outage", code="decision.unreachable")
+
+
+def _seed_recall_corpus(engine: Engine) -> dict[str, str]:
+    from datetime import datetime, timezone
+
+    from tests.fixtures.m6_recall import MEMORIES
+
+    at = datetime(2026, 11, 21, 9, 0, tzinfo=timezone.utc)
+    ids: dict[str, str] = {}
+    for key, text in MEMORIES.items():
+        event_id = f"m6-recall-{key}"
+        engine.capture(build_envelope(
+            text, event_id=event_id, actor=Actor("alpha", ActorKind.OWNER),
+            session_id="m6r", source_kind="user.message", observed_at=at,
+        ))
+        memory = engine.create_memory(MemoryDraft(
+            kind="semantic", content=text,
+            evidence=(EvidenceInput(event_id),), event_time=at, confidence=0.8,
+        ))
+        ids[key] = memory["memory_id"]
+    return ids
+
+
+def _recall_run(
+    engine: Engine, cue: str, *, rerank: str = "", weight: float = 0.0,
+    candidates: int = 8, session_id: str = "", record_injection: bool = False,
+    timeout: float = 8.0,
+) -> Any:
+    return engine.recall(
+        cue, limit=5, budget_tokens=800, session_id=session_id,
+        filters={
+            "rerank": rerank, "rerank_weight": weight,
+            "rerank_candidates": candidates, "rerank_timeout": timeout,
+        },
+        record_injection=record_injection,
+    )
+
+
+def test_decision_models_inside_recall(tmp_path):
+    """Phase 6.3 — bounded reranking, RRF fallback, budget, audited injection."""
+    from shiko.decisions import BackendReply  # noqa: F401  (documents the contract)
+    from shiko.ranking import choose_weight, ndcg, sweep_weight
+    from tests.fixtures.m6_recall import CALIBRATION_CUES, HELD_OUT_CUES
+
+    engine = _engine(tmp_path)
+    ids = _seed_recall_corpus(engine)
+    assert engine.schema_version == 16
+
+    def grades_for(cue: Mapping[str, Any]) -> dict[str, int]:
+        return {ids[key]: int(grade) for key, grade in cue["grades"].items()}
+
+    # ------------------------------------------------------- nDCG sanity
+    assert ndcg(["a", "b"], {"a": 2, "b": 0}, 2) == 1.0
+    assert ndcg(["b", "a"], {"a": 2, "b": 0}, 2) < 1.0
+    assert ndcg([], {"a": 2}, 5) == 0.0
+
+    # -------------------------------------------- calibration sweep (oracle)
+    calibration_runs = []
+    for item in CALIBRATION_CUES:
+        grades = grades_for(item)
+        engine.configure_decisions(backends={"oracle": _GradeOracle(grades)})
+        # weight 0 still judges and records every signal without moving the order
+        result = _recall_run(engine, item["cue"], rerank="oracle", weight=0.0)
+        assert result.rerank_trace["status"] == "applied", result.rerank_trace
+        assert result.rerank_trace["policy_version"] == "m6.rerank.1"
+        calibration_runs.append({
+            "candidates": list(result.candidate_trace), "grades": grades,
+        })
+
+    table = sweep_weight(calibration_runs, RERANK_WEIGHTS, k=RERANK_K)
+    chosen = choose_weight(table, max_false_recall=FALSE_RECALL_BOUND)
+    weight = float(chosen["weight"])
+    assert weight > 0.0, table
+
+    # ------------------------------------------------------- held-out comparison
+    rrf_scores: list[float] = []
+    rerank_scores: list[float] = []
+    false_recalls: list[float] = []
+    for item in HELD_OUT_CUES:
+        grades = grades_for(item)
+        baseline = _recall_run(engine, item["cue"])
+        assert baseline.rerank_trace["status"] == "disabled", baseline.rerank_trace
+        engine.configure_decisions(backends={"oracle": _GradeOracle(grades)})
+        reranked = _recall_run(engine, item["cue"], rerank="oracle", weight=weight)
+        assert reranked.rerank_trace["status"] == "applied"
+        rrf_scores.append(ndcg(baseline.memory_ids, grades, RERANK_K))
+        rerank_scores.append(ndcg(reranked.memory_ids, grades, RERANK_K))
+        false_recalls.append(
+            1.0 if any(
+                memory_id in grades and grades[memory_id] <= 0
+                for memory_id in reranked.memory_ids[:RERANK_K]
+            ) else 0.0
+        )
+        # The reranker reorders candidates; it never adds one.
+        assert set(reranked.memory_ids) <= {
+            entry["memory_id"] for entry in reranked.candidate_trace
+        }
+        # Judged candidates are named in the trace.
+        judged = {entry["memory_id"] for entry in reranked.rerank_trace["judged"]}
+        assert judged
+        assert judged <= {entry["memory_id"] for entry in reranked.candidate_trace}
+
+    mean_rrf = sum(rrf_scores) / len(rrf_scores)
+    mean_rerank = sum(rerank_scores) / len(rerank_scores)
+    mean_false = sum(false_recalls) / len(false_recalls)
+    assert mean_rerank >= mean_rrf, (mean_rrf, mean_rerank)
+    assert any(rr > rf + 1e-9 for rf, rr in zip(rrf_scores, rerank_scores)), (
+        rrf_scores, rerank_scores,
+    )
+    assert mean_false <= FALSE_RECALL_BOUND, mean_false
+
+    # ------------------------------------------------------ budget on candidates
+    engine.configure_decisions(backends={"oracle": _GradeOracle({})})
+    bounded = _recall_run(engine, HELD_OUT_CUES[0]["cue"], rerank="oracle", candidates=3)
+    assert bounded.rerank_trace["candidates"] <= 3
+    assert len(bounded.rerank_trace["judged"]) <= 3
+
+    # ------------------------------------------------- unavailable backend → RRF
+    engine.configure_decisions(backends={"down": _FailingBackend()})
+    baseline = _recall_run(engine, HELD_OUT_CUES[1]["cue"])
+    degraded = _recall_run(engine, HELD_OUT_CUES[1]["cue"], rerank="down")
+    assert degraded.status is Status.DEGRADED
+    assert "rerank:failed" in degraded.degraded_layers
+    assert any(item.code == "recall.rerank_degraded" for item in degraded.diagnostics)
+    assert degraded.memory_ids == baseline.memory_ids
+    assert degraded.rerank_trace["status"] == "failed"
+    assert degraded.rerank_trace["policy_version"] == "m6.rerank.1"
+
+    # ------------------------------------------------------- audited injection
+    engine.configure_decisions(
+        backends={"oracle": _GradeOracle(grades_for(HELD_OUT_CUES[2]))},
+    )
+    injected = _recall_run(
+        engine, HELD_OUT_CUES[2]["cue"], rerank="oracle", weight=weight,
+        session_id="m6r", record_injection=True,
+    )
+    assert injected.injection_id
+    rows = engine.injection_log(session_id="m6r", limit=5)
+    row = next(item for item in rows if item["injection_id"] == injected.injection_id)
+    assert row["policy_version"] == "m6.rerank.1"
+    assert row["rerank"]["status"] == "applied"
+    assert row["rerank"]["judged"]
+    assert [item["memory_id"] for item in row["rerank"]["judged"]] == \
+        row["envelope"]["rerank"]["judged"]
+
+    # ------------------------------------------------------------- live Jev pass
+    jev_url = os.environ.get("SHIKO_JEV_URL", "http://127.0.0.1:8765")
+    health = _jev_health(jev_url)
+    live: dict[str, Any] = {"status": "blocked"}
+    if health is None:
+        print("BLOCKED: jev rerank — no server")
+        if os.environ.get("SHIKO_REQUIRE_JEV") == "1":
+            raise AssertionError("live Jev rerank was required but no server is reachable")
+    else:
+        engine.configure_decisions(backends={"jev": JevDecisionBackend(url=jev_url)})
+        live_calibration = []
+        for item in CALIBRATION_CUES:
+            grades = grades_for(item)
+            result = _recall_run(
+                engine, item["cue"], rerank="jev", weight=0.0, candidates=8, timeout=20.0,
+            )
+            assert result.rerank_trace["status"] in {"applied", "abstained"}, result.rerank_trace
+            live_calibration.append({"candidates": list(result.candidate_trace), "grades": grades})
+        live_table = sweep_weight(live_calibration, RERANK_WEIGHTS, k=RERANK_K)
+        live_choice = choose_weight(live_table, max_false_recall=FALSE_RECALL_BOUND)
+        live_weight = float(live_choice["weight"])
+        live_rrf: list[float] = []
+        live_rerank: list[float] = []
+        for item in HELD_OUT_CUES:
+            grades = grades_for(item)
+            baseline = _recall_run(engine, item["cue"])
+            result = _recall_run(
+                engine, item["cue"], rerank="jev", weight=live_weight, timeout=20.0,
+            )
+            live_rrf.append(ndcg(baseline.memory_ids, grades, RERANK_K))
+            live_rerank.append(ndcg(result.memory_ids, grades, RERANK_K))
+        live = {
+            "status": "ran", "health": health, "weight": live_weight,
+            "table": live_table,
+            "rrf_ndcg": round(sum(live_rrf) / len(live_rrf), 4),
+            "rerank_ndcg": round(sum(live_rerank) / len(live_rerank), 4),
+            "floors": live_choice,
+        }
+        print(
+            f"jev rerank held-out nDCG rrf={live['rrf_ndcg']} "
+            f"rerank={live['rerank_ndcg']} weight={live_weight}"
+        )
+
+    artifact = _save_artifact("rerank.json", {
+        "weights": list(RERANK_WEIGHTS), "calibration": table, "chosen": chosen,
+        "held_out": {
+            "rrf_ndcg": round(mean_rrf, 4), "rerank_ndcg": round(mean_rerank, 4),
+            "false_recall": round(mean_false, 4),
+            "per_cue": [
+                {"cue": item["cue"], "rrf": round(rrf, 4), "rerank": round(rr, 4)}
+                for item, rrf, rr in zip(HELD_OUT_CUES, rrf_scores, rerank_scores)
+            ],
+        },
+        "budget": bounded.rerank_trace,
+        "degraded": degraded.rerank_trace,
+        "injection": {
+            "injection_id": injected.injection_id, "policy_version": row["policy_version"],
+            "judged": row["rerank"]["judged"],
+        },
+        "live": live,
+    })
+    print(
+        f"rerank held-out nDCG rrf={mean_rrf:.3f} rerank={mean_rerank:.3f} "
+        f"false_recall={mean_false:.3f} weight={weight} | artifact: {artifact}"
+    )
     engine.close()

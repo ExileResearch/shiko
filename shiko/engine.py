@@ -208,6 +208,12 @@ class EngineConfig:
     decision_default_fallback: str = ""
     decision_timeout: float = 0.0
     jev_url: str | None = None
+    rerank_backend: str = ""
+    rerank_candidates: int = 8
+    rerank_weight: float = 0.15
+    rerank_timeout: float = 8.0
+    rerank_min_confidence: float = 0.0
+    rerank_policy_version: str = "m6.rerank.1"
 
 
 def default_root() -> Path:
@@ -2107,6 +2113,7 @@ class Engine:
         token_count: int = 0, elapsed_ms: float | None = None,
         degraded: Sequence[str] = (), envelope: Mapping[str, Any] | None = None,
         count_access: bool = False, policy_version: str = "m5.utility.1",
+        injection_policy_version: str = "", rerank: Mapping[str, Any] | None = None,
     ) -> str | None:
         """Persist one recall-band injection for audit and diagnostics."""
         self._ensure_open()
@@ -2117,7 +2124,8 @@ class Engine:
                     "INSERT INTO recall_injections "
                     "(injection_id, owner_id, session_id, turn, source, status, sections_json, "
                     "memory_ids_json, external_refs_json, token_count, elapsed_ms, degraded_json, "
-                    "envelope_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "envelope_json, policy_version, rerank_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         injection_id, self.owner_id, str(session_id or ""), turn, str(source),
                         str(status), json.dumps(_json_safe(sections or {}), sort_keys=True),
@@ -2126,6 +2134,8 @@ class Engine:
                         int(token_count), elapsed_ms,
                         json.dumps(list(degraded), sort_keys=True),
                         json.dumps(_json_safe(envelope or {}), sort_keys=True),
+                        str(injection_policy_version or ""),
+                        json.dumps(_json_safe(rerank or {}), sort_keys=True),
                         _utc_iso(),
                     ),
                 )
@@ -2154,13 +2164,15 @@ class Engine:
         if session_id is None:
             rows = self._store.read(
                 "SELECT injection_id, session_id, turn, source, status, sections_json, memory_ids_json, "
-                "external_refs_json, token_count, elapsed_ms, degraded_json, envelope_json, created_at "
+                "external_refs_json, token_count, elapsed_ms, degraded_json, envelope_json, "
+                "policy_version, rerank_json, created_at "
                 "FROM recall_injections ORDER BY created_at DESC LIMIT ?", (int(limit),),
             )
         else:
             rows = self._store.read(
                 "SELECT injection_id, session_id, turn, source, status, sections_json, memory_ids_json, "
-                "external_refs_json, token_count, elapsed_ms, degraded_json, envelope_json, created_at "
+                "external_refs_json, token_count, elapsed_ms, degraded_json, envelope_json, "
+                "policy_version, rerank_json, created_at "
                 "FROM recall_injections WHERE session_id=? ORDER BY created_at DESC LIMIT ?",
                 (str(session_id), int(limit)),
             )
@@ -2170,7 +2182,8 @@ class Engine:
             "memory_ids": json.loads(row[6] or "[]"), "external_refs": json.loads(row[7] or "[]"),
             "token_count": int(row[8]), "elapsed_ms": row[9],
             "degraded": json.loads(row[10] or "[]"), "envelope": json.loads(row[11] or "{}"),
-            "created_at": row[12],
+            "policy_version": row[12], "rerank": json.loads(row[13] or "{}"),
+            "created_at": row[14],
         } for row in rows]
 
     def _association_graph(self, *, force: bool = False) -> tuple[AssociationGraph, bool]:
@@ -2840,7 +2853,7 @@ class Engine:
             }
             entry["signals"] = signals
             entry["baseline"] = recency * relevance * salience
-            entry["final_score"] = (
+            entry["base_final"] = (
                 weights["rrf"] * signals["rrf"]
                 + weights["activation"] * activation
                 + weights["utility"] * utility
@@ -2858,6 +2871,7 @@ class Engine:
                 + weights["goal_congruence"] * goal_congruence
                 - weights["inhibition"] * inhibition
             )
+            entry["final_score"] = entry["base_final"]
 
         competition_penalty = float(spec.get("competition_penalty", 0.0) or 0.0)
         for source, target, weight in competition_pairs:
@@ -2869,6 +2883,10 @@ class Engine:
             loser = left if left["final_score"] < right["final_score"] else right
             loser["final_score"] -= competition_penalty * weight
             loser.setdefault("competition", []).append({"with": source if loser is right else target, "weight": weight})
+
+        trace["rerank"] = self._rerank_candidates(
+            hits, query_text, spec, session_id=session_id,
+        )
 
         ranked = sorted(
             hits.values(), key=lambda item: (-item["final_score"], item["content"], item["memory_id"])
@@ -2890,6 +2908,8 @@ class Engine:
                 "memory_id": entry["memory_id"], "paths": list(entry["paths"]),
                 "path_ranks": dict(entry["path_ranks"]), "rrf": entry["score"],
                 "signals": dict(entry["signals"]), "final": round(entry["final_score"], 6),
+                "base_final": round(float(entry.get("base_final", entry["final_score"])), 6),
+                "rerank": dict(entry.get("rerank") or {}),
                 "baseline": round(entry["baseline"], 6), "kept": not dropped,
                 "evidence_ids": [link["event_id"] for link in (self.get_memory(entry["memory_id"]) or {}).get("evidence", [])],
             }
@@ -2910,6 +2930,120 @@ class Engine:
         return sorted(
             kept.values(), key=lambda item: (-item["final_score"], item["content"], item["memory_id"])
         )[: max(1, int(limit))]
+
+    def _rerank_candidates(
+        self,
+        hits: dict[str, dict[str, Any]],
+        query: str,
+        spec: Mapping[str, Any],
+        *,
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        """Bounded model judgment inside the weight matrix.
+
+        The reranker may only reorder candidates the evidence layer already
+        produced. It never adds a memory, never removes one, and any failure
+        leaves the fused order untouched with a visible diagnostic.
+        """
+        backend_name = str(spec.get("rerank") or self._config.rerank_backend or "").strip()
+        trace: dict[str, Any] = {
+            "status": "disabled", "backend": backend_name, "judged": [],
+            "weight": float(self._config.rerank_weight), "candidates": 0,
+            "calls": 0, "elapsed_ms": 0.0, "applied": 0,
+            "policy_version": str(self._config.rerank_policy_version),
+        }
+        if not backend_name:
+            return trace
+        if len(hits) < 2:
+            trace["status"] = "skipped"
+            trace["reason"] = "fewer than two candidates"
+            return trace
+
+        max_candidates = max(
+            1, int(spec.get("rerank_candidates") or self._config.rerank_candidates or 8)
+        )
+        weight = float(spec.get("rerank_weight", self._config.rerank_weight) or 0.0)
+        timeout = float(spec.get("rerank_timeout") or self._config.rerank_timeout or 3.0)
+        floor = float(
+            spec.get("rerank_min_confidence", self._config.rerank_min_confidence) or 0.0
+        )
+        trace["weight"] = weight
+        ordered = sorted(
+            hits.values(),
+            key=lambda item: (-item["final_score"], item["content"], item["memory_id"]),
+        )[:max_candidates]
+
+        questions: list[DecisionQuestion] = []
+        for entry in ordered:
+            content = " ".join(str(entry.get("content") or "").split())[:280]
+            if not content:
+                continue
+            questions.append(DecisionQuestion(
+                f"cand_{entry['memory_id']}", "noul",
+                f"The memory is directly relevant to the request. Memory: {content}",
+                true_hint="It answers or constrains the request.",
+                false_hint="It is on a different topic or too general to use.",
+            ))
+        if not questions:
+            trace["status"] = "skipped"
+            trace["reason"] = "no candidate text to judge"
+            return trace
+
+        started = time.perf_counter()
+        result = self._decisions.decide(
+            "recall.rerank", query, tuple(questions),
+            session_id=session_id, source="recall",
+            route=RoutePolicy(
+                backend=backend_name, fallback="", timeout=timeout, max_calls=1,
+                policy_version=str(self._config.rerank_policy_version),
+            ),
+        )
+        trace["calls"] = int(result.calls or 0)
+        trace["model_id"] = result.model_id
+        trace["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 3)
+        trace["candidates"] = len(questions)
+        if result.status is Status.FAILED:
+            trace["status"] = "failed"
+            trace["reason"] = (
+                result.diagnostics[0].message if result.diagnostics else "rerank backend failed"
+            )
+            return trace
+
+        for entry in hits.values():
+            entry.setdefault("rerank", {"judged": False, "signal": 0.0})
+        applied = 0
+        for question in questions:
+            memory_id = question.name[len("cand_"):]
+            entry = hits.get(memory_id)
+            if entry is None:
+                continue
+            answer = result.answers.get(question.name) or {}
+            probabilities = answer.get("probabilities") or {}
+            p_true = probabilities.get("true")
+            if p_true is None and answer.get("value") is not None:
+                p_true = 1.0 if answer.get("value") else 0.0
+            confidence = float(answer.get("confidence") or 0.0)
+            if answer.get("abstained") or p_true is None or confidence < floor:
+                entry["rerank"] = {
+                    "judged": False, "signal": 0.0,
+                    "abstained": bool(answer.get("abstained")),
+                    "confidence": round(confidence, 4),
+                }
+                continue
+            signal = max(-1.0, min(1.0, 2.0 * float(p_true) - 1.0))
+            entry["rerank"] = {
+                "judged": True, "p": round(float(p_true), 4),
+                "signal": round(signal, 4), "confidence": round(confidence, 4),
+            }
+            entry["final_score"] = float(entry.get("final_score") or 0.0) + weight * signal
+            applied += 1
+            trace["judged"].append({
+                "memory_id": memory_id, "p": round(float(p_true), 4),
+                "confidence": round(confidence, 4), "signal": round(signal, 4),
+            })
+        trace["applied"] = applied
+        trace["status"] = "applied" if applied else "abstained"
+        return trace
 
     def recall(
         self, query: str, *, limit: int = 8, budget_tokens: int = 1600,
@@ -2958,6 +3092,7 @@ class Engine:
                 diagnostics=(diagnostic,), budget_tokens=budget_tokens,
                 layer_trace=early_trace, degraded_layers=tuple(early_degraded),
                 injection_id=injection_id,
+                rerank_trace={"status": "skipped", "reason": "no candidates"},
             )
 
         max_chars = max(20, int(budget_tokens) * 4)
@@ -3000,6 +3135,15 @@ class Engine:
             state = info.get("status")
             if state in {"timed_out", "failed", "skipped_deadline", "unavailable"}:
                 degraded.append(f"{name}:{state}")
+        rerank_trace = dict(trace.get("rerank") or {})
+        if rerank_trace.get("status") == "failed":
+            degraded.append("rerank:failed")
+            diagnostics.append(Diagnostic(
+                "recall.rerank_degraded",
+                "the reranker did not answer; the fused order was used unchanged",
+                Severity.WARNING,
+                {"backend": rerank_trace.get("backend"), "reason": rerank_trace.get("reason")},
+            ))
         status = (
             Status.DEGRADED
             if (minimum_budget is not None and not selected) or degraded
@@ -3053,6 +3197,16 @@ class Engine:
             "excluded_by_budget": excluded_count, "minimum_budget": minimum_budget,
             "truncated": excluded_count > 0, "tokens_estimated": token_count,
             "recall_path": selected_paths, "degraded_layers": degraded,
+            "rerank": {
+                "status": rerank_trace.get("status"),
+                "backend": rerank_trace.get("backend"),
+                "model_id": rerank_trace.get("model_id"),
+                "policy_version": rerank_trace.get("policy_version"),
+                "weight": rerank_trace.get("weight"),
+                "judged": [
+                    item.get("memory_id") for item in (rerank_trace.get("judged") or [])
+                ],
+            },
         }
         elapsed = (time.perf_counter() - started) * 1000.0
         recall_signal: dict[str, Any] = {
@@ -3081,6 +3235,8 @@ class Engine:
                 external_refs=external_refs, token_count=token_count, elapsed_ms=round(elapsed, 3),
                 degraded=degraded, envelope=envelope, count_access=True,
                 policy_version="m5.utility.1",
+                injection_policy_version=str(rerank_trace.get("policy_version") or ""),
+                rerank=rerank_trace,
             )
         return RecallResult(
             operation="recall", status=status,
@@ -3095,6 +3251,7 @@ class Engine:
             layer_trace=layer_trace, candidate_trace=candidate_trace,
             external_refs=external_refs, baseline_order=baseline_order,
             injection_id=injection_id, recall_signal=recall_signal,
+            rerank_trace=rerank_trace,
         )
 
     # -- bounded decisions --------------------------------------------------
