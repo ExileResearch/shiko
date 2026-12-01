@@ -141,6 +141,22 @@ from .anomalies import (
     set_anomaly_status,
     set_question_status,
 )
+from .consolidation import (
+    CONSOLIDATION_POLICY,
+    candidates as consolidation_candidates_record,
+    decay_record,
+    get_candidate as get_consolidation_candidate,
+    get_record as get_consolidation_record,
+    invalidate_record,
+    records as consolidation_records_record,
+    records_for_parent,
+    replay_record,
+    retire_record,
+    save_record as save_consolidation_record,
+    signature_of,
+    upsert_candidate,
+    expire_candidates,
+)
 from .decisions import (
     DecisionAnswer,
     DecisionQuestion,
@@ -598,6 +614,7 @@ class Engine:
         memory = get_memory(self._store, memory_id) or {}
         memory["appended_revision"] = revision
         self._index_memory_safe(memory_id)
+        self.invalidate_dependents(memory_id, reason="parent revised")
         return memory
 
     def get_memory(self, memory_id: str) -> dict[str, Any] | None:
@@ -779,6 +796,7 @@ class Engine:
             detail={"supersedes_memory_id": memory_id, "reason": reason},
         )
         self.revision_impact(memory_id, reason="supersede")
+        self.invalidate_dependents(memory_id, reason="parent superseded")
         return {"old": self.get_memory(memory_id), "new": self.get_memory(by_memory_id),
                 "policy_decision": decision.to_dict()}
 
@@ -3706,6 +3724,262 @@ class Engine:
             )
             results.append(self._triage_anomaly(anomaly))
         return results
+
+    # -- consolidation ------------------------------------------------------
+
+    def consolidate(
+        self, *, quorum: int = 3, ttl_hours: float = 24.0, limit: int = 500,
+    ) -> dict[str, Any]:
+        """Group closed episodes, maintain the candidate pool, induce at quorum."""
+        self._ensure_open()
+        episodes = [
+            item for item in self.episodes(limit=limit)
+            if item.get("status") in {"completed", "failed"}
+        ]
+        for episode in episodes:
+            upsert_candidate(
+                self._store, self.owner_id, episode, ttl_hours=ttl_hours,
+            )
+        expired = expire_candidates(self._store, self.owner_id)
+        induced: list[dict[str, Any]] = []
+        updated: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        for candidate in consolidation_candidates_record(
+            self._store, self.owner_id, status="waiting", limit=limit,
+        ):
+            if int(candidate["distinct_episodes"]) < int(quorum):
+                continue
+            result = self._induce_consolidation(candidate, quorum=quorum)
+            if result.get("record") is None:
+                skipped.append(result)
+            elif result.get("created"):
+                induced.append(result)
+            else:
+                updated.append(result)
+        return {
+            "episodes": len(episodes), "expired": expired,
+            "induced": induced, "updated": updated, "skipped": skipped,
+            "status": "ok" if not skipped else "partial",
+        }
+
+    def _memory_text(self, memory_id: str) -> str:
+        memory = self.get_memory(memory_id) or {}
+        revisions = memory.get("revisions") or []
+        current = next(
+            (item for item in revisions
+             if str(item.get("revision")) == str(memory.get("current_revision"))),
+            revisions[-1] if revisions else {},
+        )
+        return str(current.get("content") or "")
+
+    def _induce_consolidation(
+        self, candidate: Mapping[str, Any], *, quorum: int = 3,
+    ) -> dict[str, Any]:
+        episodes = [
+            item for item in (
+                self.get_episode(str(episode_id))
+                for episode_id in candidate.get("episode_ids") or ()
+            ) if item
+        ]
+        parents: list[str] = []
+        events: list[str] = []
+        for episode in episodes:
+            for row in self._store.read(
+                "SELECT memory_id FROM episode_memories WHERE episode_id=?",
+                (episode["episode_id"],),
+            ):
+                if row[0] and row[0] not in parents:
+                    parents.append(str(row[0]))
+            for step in episode.get("steps") or ():
+                event_id = step.get("event_id")
+                if event_id and event_id not in events:
+                    events.append(str(event_id))
+        if not parents:
+            return {"status": "skipped", "reason": "no parent memories", "record": None}
+
+        def failed(episode: Mapping[str, Any]) -> bool:
+            return episode.get("status") == "failed" or any(
+                step.get("outcome") == "failure" for step in episode.get("steps") or ()
+            )
+
+        failures = [item for item in episodes if failed(item)]
+        exceptions = [
+            {
+                "episode_id": item["episode_id"], "title": item.get("title"),
+                "reason": "successful exception",
+            }
+            for item in episodes if not failed(item)
+        ]
+        actions: list[str] = []
+        for episode in failures:
+            for step in episode.get("steps") or ():
+                content = str(step.get("content") or "").strip()
+                if step.get("role") == "action" and content and content not in actions:
+                    actions.append(content)
+        label = str(candidate.get("label") or "")
+        content = (
+            f"When {label}: "
+            + ("; ".join(actions[:4]) if actions else "handle the failure")
+            + f". Seen in {len(failures)} distinct failing episodes."
+        )
+        if exceptions:
+            titles = ", ".join(str(item.get("title")) for item in exceptions[:3])
+            content += f" Exception: {titles} succeeded."
+
+        generalization = max(0.0, min(
+            1.0,
+            min(1.0, 0.4 + 0.2 * len(failures)) * (1.0 - 0.15 * len(exceptions)),
+        ))
+        source_length = sum(len(self._memory_text(item)) for item in parents)
+        compression = max(0.0, min(1.0, 1.0 - len(content) / max(1, source_length)))
+        kind = "procedural" if failures else "reflection"
+
+        existing_row = self._store.read_one(
+            "SELECT record_id FROM consolidation_records "
+            "WHERE owner_id=? AND signature=? AND kind=?",
+            (self.owner_id, candidate["signature"], candidate["kind"]),
+        )
+        created = existing_row is None
+        if created:
+            memory = self.derive_memory(
+                parents, content=content, kind=kind, method="consolidation",
+                policy_version=CONSOLIDATION_POLICY,
+            )
+            memory_id = str(memory["memory_id"])
+        else:
+            existing = get_consolidation_record(self._store, str(existing_row[0])) or {}
+            memory_id = str(existing.get("memory_id") or "")
+            if memory_id:
+                self.revise_memory(memory_id, content, policy_version=CONSOLIDATION_POLICY)
+                # A new parent joins the derivation: inherit its evidence roots
+                # without rewriting the memory's own history.
+                known = set(existing.get("parent_memory_ids") or [])
+                for parent in parents:
+                    if parent in known:
+                        continue
+                    for event_id, root in self._store.read(
+                        "SELECT event_id, independence_root FROM evidence_links "
+                        "WHERE memory_id=? ORDER BY created_at", (parent,),
+                    ):
+                        try:
+                            self.attach_evidence(
+                                memory_id, str(event_id), role="derives",
+                                independence_root=str(root),
+                            )
+                        except RecordError:
+                            continue
+
+        record = save_consolidation_record(
+            self._store, self.owner_id,
+            signature=str(candidate["signature"]), label=label,
+            kind=str(candidate["kind"]), memory_id=memory_id,
+            parent_memory_ids=parents, parent_event_ids=events,
+            source_episode_ids=list(candidate.get("episode_ids") or ()),
+            exceptions=exceptions, generalization_confidence=generalization,
+            compression=compression,
+        )
+        with self._store.transaction() as conn:
+            conn.execute(
+                "UPDATE consolidation_candidates SET status='induced', updated_at=? "
+                "WHERE candidate_id=?",
+                (_utc_iso(), candidate["candidate_id"]),
+            )
+        record["created"] = created
+        return {
+            "status": "induced" if created else "updated",
+            "record": record, "created": created, "reason": "",
+        }
+
+    def consolidation_candidates(
+        self, *, status: str | None = None, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return consolidation_candidates_record(
+            self._store, self.owner_id, status=status, limit=limit,
+        )
+
+    def consolidation_records(
+        self, *, status: str | None = None, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return consolidation_records_record(
+            self._store, self.owner_id, status=status, limit=limit,
+        )
+
+    def get_consolidation_record(self, record_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return get_consolidation_record(self._store, record_id)
+
+    def get_consolidation_candidate(self, candidate_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return get_consolidation_candidate(self._store, candidate_id)
+
+    def replay_consolidation(self, record_id: str) -> dict[str, Any] | None:
+        """LTP: strengthen a replayed record. Never adds an observation."""
+        self._ensure_open()
+        record = get_consolidation_record(self._store, record_id)
+        if record is None:
+            return None
+        updated = replay_record(self._store, record_id)
+        self.record_memory_event(
+            str(record["memory_id"]), "replayed", policy_version=CONSOLIDATION_POLICY,
+            detail={"record_id": record_id, "operation": "ltp"},
+        )
+        return updated
+
+    def decay_consolidation(self, record_id: str) -> dict[str, Any] | None:
+        """LTD: weaken an unvisited record. Never deletes evidence."""
+        self._ensure_open()
+        if get_consolidation_record(self._store, record_id) is None:
+            return None
+        updated = decay_record(self._store, record_id)
+        if updated is not None:
+            self.record_memory_event(
+                str(updated["memory_id"]), "decayed", policy_version=CONSOLIDATION_POLICY,
+                detail={"record_id": record_id, "operation": "ltd"},
+            )
+        return updated
+
+    def gc_consolidation(
+        self, *, max_strength: float = 0.2, older_than_days: float = 0.0,
+    ) -> list[dict[str, Any]]:
+        """Retire dormant derived records; source evidence is untouched."""
+        self._ensure_open()
+        cutoff = None
+        if older_than_days > 0:
+            cutoff = (
+                datetime.now(timezone.utc) - timedelta(days=float(older_than_days))
+            ).isoformat().replace("+00:00", "Z")
+        retired: list[dict[str, Any]] = []
+        for record in consolidation_records_record(
+            self._store, self.owner_id, status="active", limit=1000,
+        ):
+            if float(record["strength"]) > float(max_strength):
+                continue
+            if cutoff is not None and str(record["updated_at"]) >= cutoff:
+                continue
+            updated = retire_record(self._store, str(record["record_id"]))
+            if updated is not None:
+                self.record_memory_event(
+                    str(updated["memory_id"]), "retired",
+                    policy_version=CONSOLIDATION_POLICY,
+                    detail={"record_id": record["record_id"], "operation": "gc"},
+                )
+                retired.append(updated)
+        return retired
+
+    def invalidate_dependents(self, memory_id: str, *, reason: str = "parent revised") -> list[dict[str, Any]]:
+        """Mark derived records whose parent set includes this memory."""
+        self._ensure_open()
+        invalidated: list[dict[str, Any]] = []
+        for record in records_for_parent(self._store, memory_id):
+            updated = invalidate_record(
+                self._store, str(record["record_id"]),
+                reason=f"{reason}: {memory_id}",
+            )
+            if updated is not None:
+                invalidated.append(updated)
+        return invalidated
 
     def record_outcome(
         self, memory_id: str, *, signal: str, value: float | None = None,

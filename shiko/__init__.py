@@ -123,6 +123,15 @@ from .llm_config import (
     build_backend,
     load_settings,
 )
+from .consolidation import (
+    CONSOLIDATION_POLICY,
+    candidates as consolidation_candidates,
+    get_candidate as get_consolidation_candidate,
+    get_record as get_consolidation_record,
+    records as consolidation_records,
+    records_for_parent,
+    signature_of,
+)
 from .ranking import (
     choose_weight,
     dcg,
@@ -257,6 +266,14 @@ __all__ = [
     "ndcg",
     "rerank_order",
     "sweep_weight",
+    # consolidation
+    "CONSOLIDATION_POLICY",
+    "consolidation_candidates",
+    "consolidation_records",
+    "get_consolidation_candidate",
+    "get_consolidation_record",
+    "records_for_parent",
+    "signature_of",
     "ConfigError",
     "LLMSettings",
     "build_backend",

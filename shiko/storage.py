@@ -32,7 +32,7 @@ from .errors import StorageError
 from .policy import classify_provenance
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -948,10 +948,79 @@ def _migration_17(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_18(conn: sqlite3.Connection) -> None:
+    """Consolidation candidates and derived-record bookkeeping."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consolidation_candidates (
+            candidate_id      TEXT PRIMARY KEY,
+            owner_id          TEXT NOT NULL,
+            signature         TEXT NOT NULL,
+            label             TEXT NOT NULL DEFAULT '',
+            kind              TEXT NOT NULL,
+            episode_ids_json  TEXT NOT NULL DEFAULT '[]',
+            distinct_episodes INTEGER NOT NULL DEFAULT 0,
+            success_count     INTEGER NOT NULL DEFAULT 0,
+            failure_count     INTEGER NOT NULL DEFAULT 0,
+            status            TEXT NOT NULL DEFAULT 'waiting',
+            first_seen        TEXT NOT NULL,
+            last_seen         TEXT NOT NULL,
+            expires_at        TEXT,
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS consolidation_candidates_signature "
+        "ON consolidation_candidates (owner_id, signature, kind)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS consolidation_candidates_status "
+        "ON consolidation_candidates (status, last_seen)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consolidation_records (
+            record_id              TEXT PRIMARY KEY,
+            owner_id               TEXT NOT NULL,
+            signature              TEXT NOT NULL,
+            label                  TEXT NOT NULL DEFAULT '',
+            kind                   TEXT NOT NULL,
+            memory_id              TEXT NOT NULL,
+            status                 TEXT NOT NULL DEFAULT 'active',
+            strength               REAL NOT NULL DEFAULT 0.5,
+            replay_count           INTEGER NOT NULL DEFAULT 0,
+            ltd_count              INTEGER NOT NULL DEFAULT 0,
+            gc_count               INTEGER NOT NULL DEFAULT 0,
+            generalization_confidence REAL NOT NULL DEFAULT 0.5,
+            compression            REAL NOT NULL DEFAULT 0.0,
+            exceptions_json        TEXT NOT NULL DEFAULT '[]',
+            parent_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+            parent_event_ids_json  TEXT NOT NULL DEFAULT '[]',
+            source_episode_ids_json TEXT NOT NULL DEFAULT '[]',
+            policy_version         TEXT NOT NULL DEFAULT '',
+            created_at             TEXT NOT NULL,
+            updated_at             TEXT NOT NULL,
+            retired_at             TEXT,
+            invalidated_reason     TEXT
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS consolidation_records_signature "
+        "ON consolidation_records (owner_id, signature, kind)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS consolidation_records_status "
+        "ON consolidation_records (status, strength)"
+    )
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
     _migration_7, _migration_8, _migration_9, _migration_10, _migration_11, _migration_12,
-    _migration_13, _migration_14, _migration_15, _migration_16, _migration_17,
+    _migration_13, _migration_14, _migration_15, _migration_16, _migration_17, _migration_18,
 )
 
 
