@@ -137,6 +137,11 @@ def fingerprint_anomaly(draft: AnomalyDraft) -> str:
 
 
 def fingerprint_question(anomaly: Mapping[str, Any]) -> str:
+    # One question per anomaly, and an anomaly's fingerprint already includes
+    # its kind, trigger, scope and detail (so two missing attributes on the
+    # same profile do not collapse into one question).
+    if anomaly.get("fingerprint"):
+        return _sha(_canonical({"anomaly_fingerprint": anomaly["fingerprint"]}))
     return _sha(_canonical({
         "anomaly": anomaly.get("kind"), "trigger": anomaly.get("trigger_ref"),
         "scope": anomaly.get("scope"),

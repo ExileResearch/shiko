@@ -132,6 +132,16 @@ from .consolidation import (
     records_for_parent,
     signature_of,
 )
+from .profiles import (
+    PROFILE_ATTRIBUTE_KEY,
+    attribute_evidence,
+    detect_gaps,
+    gap_signals,
+    list_gaps,
+    rebuild_profile,
+    self_profile,
+    set_self_entity,
+)
 from .ranking import (
     choose_weight,
     dcg,
@@ -274,6 +284,15 @@ __all__ = [
     "get_consolidation_record",
     "records_for_parent",
     "signature_of",
+    # profiles
+    "PROFILE_ATTRIBUTE_KEY",
+    "attribute_evidence",
+    "detect_gaps",
+    "gap_signals",
+    "list_gaps",
+    "rebuild_profile",
+    "self_profile",
+    "set_self_entity",
     "ConfigError",
     "LLMSettings",
     "build_backend",

@@ -218,3 +218,155 @@ def test_consolidation_and_reconsolidation(tmp_path):
     persisted = reopened.get_consolidation_record(db_record["record_id"]) or {}
     assert persisted["status"] == "invalidated"
     reopened.close()
+
+
+# --------------------------------------------------------------------------
+# Phase 7.2 — profiles, metamemory and curiosity
+# --------------------------------------------------------------------------
+
+
+def _profile_memory(
+    engine: Engine, key: str, attributes: dict, *, text: str | None = None,
+) -> str:
+    event_id = f"m7p-{key}"
+    content = text or f"{key} states {attributes}."
+    engine.capture(build_envelope(
+        content, event_id=event_id, actor=Actor("alpha", ActorKind.OWNER),
+        session_id="m7p", source_kind="user.message", observed_at=AT,
+    ))
+    memory = engine.create_memory(MemoryDraft(
+        kind="semantic", content=content,
+        evidence=(EvidenceInput(event_id),), event_time=AT, confidence=0.8,
+        metadata={"profile_attributes": attributes},
+    ))
+    return memory["memory_id"]
+
+
+def test_profiles_metamemory_and_curiosity(tmp_path):
+    """Phase 7.2 — rebuilt attributes, scoped gaps, one question, stable resolution."""
+    engine = _engine(tmp_path)
+    assert engine.schema_version == SCHEMA_VERSION
+
+    arm = engine.register_profile("arm", "project")
+    arm_id = arm["profile_id"]
+    arm_memories = [
+        _profile_memory(engine, "arm1", {"motor_model": "NEMA17"},
+                        text="The arm uses NEMA17 motors."),
+        _profile_memory(engine, "arm2", {"camera_model": "M2000"},
+                        text="The wrist camera is an M2000."),
+        _profile_memory(engine, "arm3", {"gearbox": "20:1"},
+                        text="The shoulder gearbox is 20:1."),
+    ]
+    for memory_id in arm_memories:
+        engine.link_profile_memory(arm_id, memory_id)
+
+    # ------------------------------------------------ rebuild from canonical state
+    rebuilt = engine.rebuild_profile(arm_id)
+    attributes = {item["attribute"]: item["value"] for item in rebuilt["attribute_evidence"]}
+    assert attributes == {"motor_model": "NEMA17", "camera_model": "M2000", "gearbox": "20:1"}
+    assert rebuilt["attributes"]["motor_model"] == "NEMA17"
+    for item in rebuilt["attribute_evidence"]:
+        assert item["evidence"], item
+        assert item["evidence"][0]["memory_id"] in arm_memories
+        assert item["evidence"][0]["event_ids"]
+    assert rebuilt["open_gaps"] == []
+
+    # ------------------------------------------------------- one gap, one question
+    gaps = engine.detect_profile_gaps(arm_id, required=("motor_model", "payload_kg"))
+    assert len(gaps) == 1, gaps
+    payload_gap = gaps[0]
+    assert payload_gap["attribute"] == "payload_kg"
+    assert payload_gap["status"] == "open"
+    assert payload_gap["question_id"]
+    assert len(payload_gap["contributing_memory_ids"]) == 3
+    assert engine.profile_gap_signals(arm_id) == ["payload_kg"]
+
+    question = engine.get_question(payload_gap["question_id"]) or {}
+    assert question["status"] == "open"
+    assert question["scope"] == f"profile:{arm_id}"
+    assert "payload_kg" in question["text"]
+    assert any(
+        link["target_type"] == "profile" and link["target_id"] == arm_id
+        for link in question["links"]
+    )
+
+    # ------------------------------------------- rebuild is idempotent, no duplicates
+    engine.rebuild_profile(arm_id, required=("payload_kg",))
+    again = engine.detect_profile_gaps(arm_id, required=("payload_kg",))
+    assert again[0]["gap_id"] == payload_gap["gap_id"]
+    assert again[0]["question_id"] == payload_gap["question_id"]
+    arm_questions = engine.questions(status="open", scope=f"profile:{arm_id}")
+    assert len(arm_questions) == 1
+
+    # ------------------------------------------------ unrelated project stays scoped
+    drone = engine.register_profile("drone", "project")
+    drone_id = drone["profile_id"]
+    drone_memory = _profile_memory(engine, "drone1", {"motor_model": "2207"},
+                                   text="The drone uses 2207 motors.")
+    engine.link_profile_memory(drone_id, drone_memory)
+    engine.rebuild_profile(drone_id)
+    drone_gaps = engine.detect_profile_gaps(drone_id, required=("payload_kg",))
+    assert len(drone_gaps) == 1
+    assert drone_gaps[0]["question_id"] != payload_gap["question_id"]
+    drone_question = engine.get_question(drone_gaps[0]["question_id"]) or {}
+    assert drone_question["scope"] == f"profile:{drone_id}"
+    assert len(engine.questions(status="open", scope=f"profile:{arm_id}")) == 1
+
+    # ------------------------------------- supplying evidence retires gap and question
+    payload_memory = _profile_memory(
+        engine, "arm-payload", {"payload_kg": 2.4},
+        text="The arm payload is 2.4 kg.",
+    )
+    engine.link_profile_memory(arm_id, payload_memory)
+    engine.rebuild_profile(arm_id)
+    resolved = engine.detect_profile_gaps(arm_id, required=("payload_kg",))
+    assert resolved[0]["status"] == "retired"
+    assert resolved[0]["resolved_by"] == [payload_memory]
+    answered = engine.get_question(payload_gap["question_id"]) or {}
+    assert answered["status"] == "answered"
+    assert answered["resolution_ref"] == payload_memory
+    assert engine.profile_gap_signals(arm_id) == []
+    # The gap's prior state is still addressable.
+    assert engine.profile_gaps(profile_id=arm_id, status="retired")
+
+    # ----------------------------------- rebuild reproduces and does not reopen it
+    rebuilt_again = engine.rebuild_profile(arm_id, required=("payload_kg",))
+    attributes_again = {
+        item["attribute"]: item["value"] for item in rebuilt_again["attribute_evidence"]
+    }
+    assert attributes_again["payload_kg"] == 2.4
+    assert engine.get_question(payload_gap["question_id"])["status"] == "answered"
+    assert engine.profile_gaps(profile_id=arm_id, status="open") == []
+
+    # ------------------------------------------ a changed value leaves a history
+    payload_v2 = _profile_memory(
+        engine, "arm-payload-2", {"payload_kg": 3.0},
+        text="The payload grew to 3.0 kg.",
+    )
+    engine.link_profile_memory(arm_id, payload_v2)
+    rebuilt_v2 = engine.rebuild_profile(arm_id)
+    values = {item["attribute"]: item["value"] for item in rebuilt_v2["attribute_evidence"]}
+    assert values["payload_kg"] == 3.0
+    history = rebuilt_v2["historical_states"]
+    assert any(
+        item["attribute"] == "payload_kg" and item["value"] == 2.4 and item["valid_to"]
+        for item in history
+    ), history
+    assert rebuilt_v2["gaps"] == [] if "gaps" in rebuilt_v2 else True
+
+    # --------------------------------------------------------------- self entity
+    self_entity = engine.set_self_entity(arm_id) or {}
+    assert self_entity["profile_id"] == arm_id
+    assert self_entity["is_self"] is True
+    assert (engine.self_entity() or {})["profile_id"] == arm_id
+
+    # ------------------------------------------------------------- survives reopen
+    engine.close()
+    reopened = _engine(tmp_path)
+    persisted = reopened.get_profile(arm_id) or {}
+    assert persisted["attributes"]["payload_kg"] == 3.0
+    assert (reopened.self_entity() or {})["profile_id"] == arm_id
+    persisted_question = reopened.get_question(payload_gap["question_id"]) or {}
+    assert persisted_question["status"] == "answered"
+    assert persisted_question["resolution_ref"] == payload_memory
+    reopened.close()

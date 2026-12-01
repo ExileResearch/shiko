@@ -427,7 +427,7 @@ def get_profile(store: Store, profile_id: str) -> dict[str, Any] | None:
     row = store.read_one(
         "SELECT profile_id, entity_id, name, entity_type, summary, confidence, attributes_json, "
         "aliases_json, contradictions_json, gaps_json, pending_intentions_json, "
-        "historical_states_json, last_encountered, created_at, updated_at "
+        "historical_states_json, last_encountered, created_at, updated_at, is_self "
         "FROM profiles WHERE profile_id=?",
         (profile_id,),
     )
@@ -446,6 +446,7 @@ def get_profile(store: Store, profile_id: str) -> dict[str, Any] | None:
         "aliases": _load(row[7]), "contradictions": _load(row[8]), "gaps": _load(row[9]),
         "pending_intentions": _load(row[10]), "historical_states": _load(row[11]),
         "last_encountered": row[12], "created_at": row[13], "updated_at": row[14],
+        "is_self": bool(row[15]),
         "memberships": memberships,
     }
 

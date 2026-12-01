@@ -32,7 +32,7 @@ from .errors import StorageError
 from .policy import classify_provenance
 from .results import CaptureResult, Diagnostic, Severity
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 DB_NAME = "shiko.db"
 
 # Columns every event read shares, so get_event() and list_events() cannot drift.
@@ -1017,10 +1017,74 @@ def _migration_18(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_19(conn: sqlite3.Connection) -> None:
+    """Profile attributes, gaps and historical states derived from canonical rows."""
+    conn.execute(
+        "ALTER TABLE profiles ADD COLUMN is_self INTEGER NOT NULL DEFAULT 0"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS profile_attributes (
+            profile_id  TEXT NOT NULL,
+            attribute   TEXT NOT NULL,
+            value_json  TEXT NOT NULL DEFAULT 'null',
+            confidence  REAL,
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            updated_at  TEXT NOT NULL,
+            PRIMARY KEY (profile_id, attribute)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS profile_gaps (
+            gap_id        TEXT PRIMARY KEY,
+            owner_id      TEXT NOT NULL,
+            profile_id    TEXT NOT NULL,
+            attribute     TEXT NOT NULL,
+            reason        TEXT NOT NULL DEFAULT '',
+            contributing_json TEXT NOT NULL DEFAULT '[]',
+            status        TEXT NOT NULL DEFAULT 'open',
+            question_id   TEXT,
+            created_at    TEXT NOT NULL,
+            retired_at    TEXT,
+            resolved_by_json TEXT NOT NULL DEFAULT '[]'
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS profile_gaps_open "
+        "ON profile_gaps (profile_id, attribute) WHERE status='open'"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS profile_gaps_status "
+        "ON profile_gaps (status, created_at)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS profile_states (
+            state_id    TEXT PRIMARY KEY,
+            profile_id  TEXT NOT NULL,
+            attribute   TEXT NOT NULL,
+            value_json  TEXT NOT NULL DEFAULT 'null',
+            valid_from  TEXT,
+            valid_to    TEXT,
+            reason      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS profile_states_profile "
+        "ON profile_states (profile_id, attribute, created_at)"
+    )
+
+
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6,
     _migration_7, _migration_8, _migration_9, _migration_10, _migration_11, _migration_12,
     _migration_13, _migration_14, _migration_15, _migration_16, _migration_17, _migration_18,
+    _migration_19,
 )
 
 

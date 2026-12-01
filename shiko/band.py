@@ -69,12 +69,24 @@ def _profile_lines(store: Any, *, max_tokens: int) -> str:
     lines: list[str] = []
     try:
         rows = store.read(
-            "SELECT name, summary FROM profiles ORDER BY updated_at DESC LIMIT 4"
+            "SELECT profile_id, name, summary FROM profiles ORDER BY updated_at DESC LIMIT 4"
         )
     except Exception:
         rows = []
-    for name, summary in rows:
+    for profile_id, name, summary in rows:
         line = f"profile: {name}" + (f" — {summary}" if summary else "")
+        try:
+            gaps = [
+                str(row[0]) for row in store.read(
+                    "SELECT attribute FROM profile_gaps "
+                    "WHERE profile_id=? AND status='open' ORDER BY attribute",
+                    (profile_id,),
+                )
+            ]
+        except Exception:
+            gaps = []
+        if gaps:
+            line += f" — gaps: {', '.join(gaps)}"
         lines.append(line)
     return _fit(lines, max_tokens=max_tokens)
 

@@ -157,6 +157,15 @@ from .consolidation import (
     upsert_candidate,
     expire_candidates,
 )
+from .profiles import (
+    attribute_evidence,
+    detect_gaps as detect_profile_gaps_record,
+    gap_signals,
+    list_gaps,
+    rebuild_profile as rebuild_profile_record,
+    self_profile,
+    set_self_entity as set_self_entity_record,
+)
 from .decisions import (
     DecisionAnswer,
     DecisionQuestion,
@@ -3705,25 +3714,36 @@ class Engine:
     ) -> list[dict[str, Any]]:
         """Turn missing required profile attributes into scoped questions."""
         self._ensure_open()
-        from .properties import get_profile as get_profile_record
+        return detect_profile_gaps_record(self, profile_id, required)
 
-        profile = get_profile_record(self._store, profile_id)
-        if profile is None:
-            return []
-        attributes = profile.get("attributes") or {}
-        results: list[dict[str, Any]] = []
-        for name in required:
-            if str(attributes.get(name) or "").strip():
-                continue
-            anomaly = self.record_anomaly(
-                "missing_profile_attribute",
-                f"profile {profile.get('name') or profile_id} has no {name}",
-                trigger_type="profile", trigger_ref=profile_id,
-                scope=f"profile:{profile_id}",
-                detail={"attribute": name}, severity=0.6, novelty=0.6,
-            )
-            results.append(self._triage_anomaly(anomaly))
-        return results
+    def rebuild_profile(
+        self, profile_id: str, *, required: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Regenerate a profile from canonical memberships; optionally check gaps."""
+        self._ensure_open()
+        rebuilt = rebuild_profile_record(self._store, self.owner_id, profile_id)
+        if rebuilt and required:
+            rebuilt["gaps"] = detect_profile_gaps_record(self, profile_id, required)
+        return rebuilt
+
+    def profile_gaps(
+        self, *, profile_id: str | None = None, status: str | None = "open",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return list_gaps(self._store, profile_id=profile_id, status=status, limit=limit)
+
+    def profile_gap_signals(self, profile_id: str) -> list[str]:
+        self._ensure_open()
+        return gap_signals(self, profile_id)
+
+    def set_self_entity(self, profile_id: str) -> dict[str, Any] | None:
+        self._ensure_open()
+        return set_self_entity_record(self._store, self.owner_id, profile_id)
+
+    def self_entity(self) -> dict[str, Any] | None:
+        self._ensure_open()
+        return self_profile(self._store, self.owner_id)
 
     # -- consolidation ------------------------------------------------------
 
