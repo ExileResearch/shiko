@@ -132,6 +132,13 @@ from .consolidation import (
     records_for_parent,
     signature_of,
 )
+from .metamemory import (
+    CURIOSITY_POLICY,
+    curiosity_score,
+    ranking as curiosity_ranking,
+    refresh as refresh_curiosity,
+    snapshot as metamemory_snapshot,
+)
 from .profiles import (
     PROFILE_ATTRIBUTE_KEY,
     attribute_evidence,
@@ -293,6 +300,12 @@ __all__ = [
     "rebuild_profile",
     "self_profile",
     "set_self_entity",
+    # metamemory and curiosity
+    "CURIOSITY_POLICY",
+    "curiosity_score",
+    "curiosity_ranking",
+    "metamemory_snapshot",
+    "refresh_curiosity",
     "ConfigError",
     "LLMSettings",
     "build_backend",

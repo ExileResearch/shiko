@@ -15,6 +15,7 @@ from pathlib import Path
 from shiko import (
     Actor,
     ActorKind,
+    CURIOSITY_POLICY,
     Engine,
     EngineConfig,
     EvidenceInput,
@@ -242,6 +243,22 @@ def _profile_memory(
     return memory["memory_id"]
 
 
+def test_curiosity_score_bounds():
+    """7.2b — the curiosity formula is bounded and monotone in its inputs."""
+    from shiko.metamemory import curiosity_score
+
+    assert curiosity_score(
+        expected_gain=1.0, uncertainty=1.0, novelty=1.0, cost=0.0,
+    ) == 1.0
+    low = curiosity_score(expected_gain=0.2, uncertainty=0.3, novelty=0.2, cost=0.1)
+    high = curiosity_score(expected_gain=0.9, uncertainty=0.9, novelty=0.9, cost=0.1)
+    assert high > low
+    cheap = curiosity_score(expected_gain=0.8, uncertainty=0.8, novelty=0.8, cost=0.0)
+    costly = curiosity_score(expected_gain=0.8, uncertainty=0.8, novelty=0.8, cost=2.0)
+    assert cheap > costly
+    assert 0.0 <= low <= 1.0 and 0.0 <= high <= 1.0
+
+
 def test_profiles_metamemory_and_curiosity(tmp_path):
     """Phase 7.2 — rebuilt attributes, scoped gaps, one question, stable resolution."""
     engine = _engine(tmp_path)
@@ -298,6 +315,28 @@ def test_profiles_metamemory_and_curiosity(tmp_path):
     arm_questions = engine.questions(status="open", scope=f"profile:{arm_id}")
     assert len(arm_questions) == 1
 
+    # ------------------------------------------------ metamemory and curiosity
+    engine.refresh_curiosity()
+    curious = engine.curiosity(limit=10)
+    arm_curiosity = next(
+        item for item in curious if item["question_id"] == payload_gap["question_id"]
+    )
+    assert arm_curiosity["knowledge_gap"] == "payload_kg"
+    assert 0.0 < arm_curiosity["score"] <= 1.0
+    assert arm_curiosity["expected_gain"] > 0.3
+    assert arm_curiosity["novelty"] > 0.5, arm_curiosity
+    assert engine.get_question(payload_gap["question_id"])["priority"] == arm_curiosity["score"]
+    prediction = engine.get_prediction(arm_memories[0]) or {}
+    assert prediction["knowledge_gap"] == "payload_kg"
+    assert prediction["curiosity"] == arm_curiosity["score"]
+    assert payload_gap["question_id"] in prediction["unresolved_questions"]
+    snapshot = engine.metamemory()
+    assert snapshot["gaps"]["open"] == 1
+    assert snapshot["questions"]["open"] >= 1
+    assert "procedural" in snapshot["coverage"]["missing_kinds"]
+    assert snapshot["predictions"]["knowledge_gaps"] >= 1
+    assert snapshot["policy_version"] == CURIOSITY_POLICY
+
     # ------------------------------------------------ unrelated project stays scoped
     drone = engine.register_profile("drone", "project")
     drone_id = drone["profile_id"]
@@ -337,6 +376,14 @@ def test_profiles_metamemory_and_curiosity(tmp_path):
     assert attributes_again["payload_kg"] == 2.4
     assert engine.get_question(payload_gap["question_id"])["status"] == "answered"
     assert engine.profile_gaps(profile_id=arm_id, status="open") == []
+    engine.refresh_curiosity()
+    cleared = engine.get_prediction(arm_memories[0]) or {}
+    assert cleared["knowledge_gap"] is None
+    assert float(cleared["curiosity"] or 0.0) == 0.0
+    snapshot_after = engine.metamemory()
+    # The arm gap is retired; the unrelated drone gap is still open and alone.
+    assert snapshot_after["gaps"]["open"] == 1
+    assert snapshot_after["gaps"]["by_attribute"].get("payload_kg") == 1
 
     # ------------------------------------------ a changed value leaves a history
     payload_v2 = _profile_memory(

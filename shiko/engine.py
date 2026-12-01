@@ -157,6 +157,12 @@ from .consolidation import (
     upsert_candidate,
     expire_candidates,
 )
+from .metamemory import (
+    CURIOSITY_POLICY,
+    ranking as curiosity_ranking,
+    refresh as refresh_curiosity_record,
+    snapshot as metamemory_snapshot,
+)
 from .profiles import (
     attribute_evidence,
     detect_gaps as detect_profile_gaps_record,
@@ -3714,7 +3720,26 @@ class Engine:
     ) -> list[dict[str, Any]]:
         """Turn missing required profile attributes into scoped questions."""
         self._ensure_open()
-        return detect_profile_gaps_record(self, profile_id, required)
+        results = detect_profile_gaps_record(self, profile_id, required)
+        # Opening or retiring a gap changes curiosity; refresh the mirror so the
+        # question priority and the contributing predictions agree immediately.
+        refresh_curiosity_record(self, limit=200)
+        return results
+
+    def metamemory(self) -> dict[str, Any]:
+        """Coverage, recall difficulty, gaps and open work in one view."""
+        self._ensure_open()
+        return metamemory_snapshot(self)
+
+    def curiosity(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Open questions ranked by expected value, with fresh estimates."""
+        self._ensure_open()
+        return curiosity_ranking(self, limit=limit)
+
+    def refresh_curiosity(self, *, limit: int = 500) -> dict[str, Any]:
+        """Re-score open questions and clear resolved prediction mirrors."""
+        self._ensure_open()
+        return refresh_curiosity_record(self, limit=limit)
 
     def rebuild_profile(
         self, profile_id: str, *, required: Sequence[str] = (),
